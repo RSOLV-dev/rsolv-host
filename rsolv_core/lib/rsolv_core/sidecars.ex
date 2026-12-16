@@ -116,7 +116,16 @@ defmodule RsolvCore.Sidecars do
   @spec majors(String.t()) :: [pos_integer()]
   def majors(kind), do: Enum.sort(for {{^kind, major}, _} <- @table, do: major)
 
-  @doc "`image@digest` for `arch` (`amd64` or `arm64`); raises `KeyError` for any other."
+  @doc """
+  `image@digest` for `arch` (`amd64` or `arm64`), read from the table, never
+  from the caller's map: raises `ArgumentError` unless `entry` is exactly what
+  `fetch/2` returns for its `{kind, major}`, and `KeyError` for any other `arch`.
+  """
   @spec image_ref(entry(), String.t()) :: String.t()
-  def image_ref(entry, arch), do: entry.image <> "@" <> Map.fetch!(entry.digests, arch)
+  def image_ref(%{kind: kind, major: major} = entry, arch) do
+    case fetch(kind, major) do
+      {:ok, ^entry} -> entry.image <> "@" <> Map.fetch!(entry.digests, arch)
+      _ -> raise ArgumentError, "not a pinned sidecar entry: #{inspect({kind, major})}"
+    end
+  end
 end
