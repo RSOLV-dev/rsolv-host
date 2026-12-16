@@ -1,0 +1,115 @@
+name: sidecar-mirror
+# Copies each pinned sidecar image (RsolvCore.Sidecars, as printed by
+# rsolv_host/scripts/sidecar-pins.exs) from Docker Hub to ghcr.io/rsolv-dev/postgres
+# by digest, unchanged, then attests each mirrored digest (RFC-151 D2).
+# The attest steps are generated from the printer; rsolv_core's
+# sidecar_mirror_test.exs fails if they drift. Regenerate with:
+#   cd rsolv_core && mix run --no-start ../rsolv_host/scripts/sidecar-pins.exs
+on: { workflow_dispatch: {} }
+permissions: {}
+jobs:
+  mirror:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: mirror
+    timeout-minutes: 30
+    permissions: { contents: read, packages: write, id-token: write, attestations: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with: { otp-version: "29.0.4", elixir-version: "1.20.2", version-type: strict }
+      # MIX_ENV=prod: rsolv_core has no prod deps, so nothing is fetched here.
+      # Compiling first keeps mix's own output out of the printer's stdout.
+      - name: Print the pins (exactly 8 well-formed lines)
+        working-directory: rsolv_core
+        env: { MIX_ENV: prod }
+        run: |
+          set -euo pipefail
+          mix compile
+          mix run --no-start ../rsolv_host/scripts/sidecar-pins.exs >"$RUNNER_TEMP/pins.txt"
+          cat "$RUNNER_TEMP/pins.txt"
+          re='^postgres [0-9]+ (amd64|arm64) docker\.io/library/postgres@(sha256:[0-9a-f]{64}) ghcr\.io/rsolv-dev/postgres@\2$'
+          test "$(wc -l <"$RUNNER_TEMP/pins.txt")" -eq 8
+          test "$(grep -cE "$re" "$RUNNER_TEMP/pins.txt")" -eq 8
+      - name: Install crane v0.22.1 (pinned release, SHA-256 checked)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o crane.tgz https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  crane.tgz" | sha256sum -c
+          tar -xzf crane.tgz crane
+          sudo install crane /usr/local/bin/
+          crane version
+      # crane copy by digest is byte-preserving; the check hashes the manifest
+      # bytes ghcr serves, rather than trusting the registry's digest header.
+      - name: Copy each pinned digest, unchanged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
+          while read -r _kind _major _arch src dst; do
+            crane copy "$src" "$dst"
+            test "sha256:$(crane manifest "$dst" | sha256sum | cut -d' ' -f1)" = "${dst#*@}"
+            echo "mirrored $dst"
+          done <"$RUNNER_TEMP/pins.txt"
+      # create-storage-record needs artifact-metadata: write, which this job
+      # doesn't get. The registry credentials come from crane's login above.
+      - name: Attest postgres 15 amd64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:b14fdb40f71c4ccdaf0f01afb3207f1f7e50fe281ad7480fe24e9974632bd892
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 15 arm64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:29d8637dc6e688cb732a85cfd9577d8367f2a45871a9c04fba6e67205c6987c4
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 16 amd64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:e8a7960781a4aeb21928aa4565124f0e469bd27e0bcc4321d8b9102145312f84
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 16 arm64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:d0205a117858d3e6cb6b6a47fa4803c92cf14c393efd26dffb5d4f989ddd968c
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 17 amd64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:e711be2c7ff64c9eb8883fc87571621be6caa2f943d825a49e5d20ac5b0221d7
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 17 arm64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:e6bb6bb75193a073127c65d9b002789653507ef3db1dff4242c5a9a17cf3ed40
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 18 amd64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:32f5fdbf4d27ebe0d4552313126a593400f40b21bff207e43617b2305838bce3
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest postgres 18 arm64
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/rsolv-dev/postgres
+          subject-digest: sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a
+          push-to-registry: true
+          create-storage-record: false
