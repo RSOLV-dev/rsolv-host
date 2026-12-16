@@ -147,6 +147,9 @@ defmodule RsolvCore.SidecarsTest do
             %{e | major: 19},
             %{e | major: 16},
             Map.delete(e, :uid),
+            Map.delete(e, :kind),
+            Map.delete(e, :major),
+            "postgres",
             %{kind: "postgres", major: 17, image: e.image, digests: e.digests}
           ] do
         assert_raise ArgumentError, fn -> Sidecars.image_ref(tampered, "amd64") end

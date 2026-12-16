@@ -128,4 +128,6 @@ defmodule RsolvCore.Sidecars do
       _ -> raise ArgumentError, "not a pinned sidecar entry: #{inspect({kind, major})}"
     end
   end
+
+  def image_ref(_entry, _arch), do: raise(ArgumentError, "not a pinned sidecar entry")
 end
