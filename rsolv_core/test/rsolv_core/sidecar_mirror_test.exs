@@ -23,6 +23,9 @@ defmodule RsolvCore.SidecarMirrorTest do
 
   @attest_step ~r|\n +uses: actions/attest-build-provenance@[0-9a-f]{40} # v[0-9.]+\n +with:\n +subject-name: (\S+)\n +subject-digest: (\S+)\n +push-to-registry: true\n +create-storage-record: false\n|
 
+  # Every crane subcommand that writes to a registry.
+  @crane_write ~r/\bcrane\s+(?:index\s+append|copy|cp|push|append|mutate|tag|delete|rebase|flatten)\b[^\n]*/
+
   defp printed do
     capture_io(fn -> Code.eval_file(@printer) end)
     |> String.split("\n", trim: true)
@@ -55,7 +58,7 @@ defmodule RsolvCore.SidecarMirrorTest do
         Regex.scan(~r/^ +copy (\S+) (\S+)$/m, workflow(), capture: :all_but_first)
 
       assert copied == Enum.map(printed(), fn [_, _, _, src, dst] -> [src, dst] end)
-      assert length(Regex.scan(~r/crane copy/, workflow())) == 1
+      assert Regex.scan(@crane_write, workflow()) == [[~s(crane copy "$1" "$2")]]
     end
 
     test "has one attest step per printed mirror ref, in order, and no other attest step" do
@@ -72,7 +75,10 @@ defmodule RsolvCore.SidecarMirrorTest do
     test "no step can be skipped or allowed to fail: the only if: is the job's main-only guard" do
       yaml = workflow()
 
-      assert Regex.scan(~r/^.*\bif:.*$/m, yaml) == [["    if: github.ref == 'refs/heads/main'"]]
+      assert Regex.scan(~r/^.*(?<![\w-])["']?if["']?\s*:.*$/m, yaml) ==
+               [["    if: github.ref == 'refs/heads/main'"]]
+
+      # Anywhere, any quoting: a bare substring is stricter than a key match.
       refute yaml =~ ~r/continue-on-error/i
     end
 
