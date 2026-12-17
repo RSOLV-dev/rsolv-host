@@ -1,7 +1,7 @@
 defmodule RsolvCore.SidecarMirrorTest do
-  # The mirror workflow (RFC-151 D2, plan T6) copies what the pin printer
-  # prints and attests one digest per generated step. These tests hold the
-  # printer to the table and the workflow's attest steps to the printer.
+  # The mirror workflow (RFC-151 D2, plan T6) holds the pins literally, so its
+  # privileged job runs no BEAM. These tests hold the printer to the table and
+  # the workflow's copy lines and attest steps to the printer.
   use ExUnit.Case, async: true
 
   import ExUnit.CaptureIO
@@ -21,11 +21,16 @@ defmodule RsolvCore.SidecarMirrorTest do
     {"18", "arm64", "sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a"}
   ]
 
+  @attest_step ~r|\n +uses: actions/attest-build-provenance@[0-9a-f]{40} # v[0-9.]+\n +with:\n +subject-name: (\S+)\n +subject-digest: (\S+)\n +push-to-registry: true\n +create-storage-record: false\n|
+
   defp printed do
     capture_io(fn -> Code.eval_file(@printer) end)
     |> String.split("\n", trim: true)
     |> Enum.map(&String.split(&1, " "))
   end
+
+  # The workflow without its full-line comments, so prose can't trip or satisfy a check.
+  defp workflow, do: Regex.replace(~r/^ *#.*\n/m, File.read!(@workflow), "")
 
   describe "the pin printer" do
     test "prints exactly the 8 pinned images, Docker Hub source to the ghcr mirror, digest unchanged" do
@@ -45,19 +50,34 @@ defmodule RsolvCore.SidecarMirrorTest do
   end
 
   describe "the sidecar-mirror workflow" do
+    test "copies exactly the printed source→mirror pairs, in order, through one crane copy" do
+      copied =
+        Regex.scan(~r/^ +copy (\S+) (\S+)$/m, workflow(), capture: :all_but_first)
+
+      assert copied == Enum.map(printed(), fn [_, _, _, src, dst] -> [src, dst] end)
+      assert length(Regex.scan(~r/crane copy/, workflow())) == 1
+    end
+
     test "has one attest step per printed mirror ref, in order, and no other attest step" do
-      yaml = File.read!(@workflow)
+      yaml = workflow()
 
       attested =
-        Regex.scan(
-          ~r|\n +uses: actions/attest-build-provenance@[0-9a-f]{40} # v[0-9.]+\n +with:\n +subject-name: (\S+)\n +subject-digest: (\S+)\n +push-to-registry: true\n +create-storage-record: false\n|,
-          yaml,
-          capture: :all_but_first
-        )
+        Regex.scan(@attest_step, yaml, capture: :all_but_first)
         |> Enum.map(fn [name, digest] -> name <> "@" <> digest end)
 
       assert length(Regex.scan(~r/attest-build-provenance@/, yaml)) == length(attested)
       assert attested == Enum.map(printed(), &List.last/1)
+    end
+
+    test "no step can be skipped or allowed to fail: the only if: is the job's main-only guard" do
+      yaml = workflow()
+
+      assert Regex.scan(~r/^.*\bif:.*$/m, yaml) == [["    if: github.ref == 'refs/heads/main'"]]
+      refute yaml =~ ~r/continue-on-error/i
+    end
+
+    test "the privileged job runs no BEAM and no repository code" do
+      refute workflow() =~ ~r/setup-beam|\bmix\b|actions\/checkout/
     end
   end
 end
