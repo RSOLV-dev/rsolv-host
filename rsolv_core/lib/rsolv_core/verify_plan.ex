@@ -8,13 +8,21 @@ defmodule RsolvCore.VerifyPlan do
   and reads the report with `report.argv` (`null` means the test's own
   output is the report). It never runs a command from the work job.
 
-  `v` is 1 or 2. A v1 plan's `prepare` runs only `rm`, so a host that still
+  `v` is 1, 2 or 3. A v1 plan's `prepare` runs only `rm`, so a host that still
   runs `prepare` after writing the change set (0.1.0) runs no project code
   there. v2 needs a host that builds on the base (0.2.0): its `prepare` may
   run project tooling, and it adds `test_prepare` (0–8 argvs) and `env`, whose
   keys are among #{inspect(~w(MIX_ENV RACK_ENV RAILS_ENV))} and whose every value is
   `"test"`; the host sets it on every TEST step and nowhere else. v1 has
   neither key, and decodes with `test_prepare: []` and `env: %{}`.
+
+  v3 (RFC-151) is v2 plus `services`: 0–1 sidecars, each exactly
+  `kind`, `major`, `user`, `db` (or `null`), `port` and `aliases`. `{kind,
+  major}` must be pinned in `RsolvCore.Sidecars`; a plan never names an image
+  or a digest, and the host derives every image ref and URL. `user` and `db`
+  match `[a-z_][a-z0-9_]{0,62}`, `port` is 1024–65535 and unique, and
+  `aliases` holds 0–4 distinct lowercase DNS labels. v1 and v2 decode with
+  `services: []`. A host older than v3 refuses a v3 plan as `invalid_plan`.
 
   Every argv is 1–256 arguments of 1–4096 bytes of `RsolvCore.Text.plain?/1`
   text. Its executable must be one of #{inspect(~w(npx python bundle mix mvn vendor/bin/phpunit cat rm find))}.
@@ -30,7 +38,7 @@ defmodule RsolvCore.VerifyPlan do
   Containment is the sandbox: the verify job runs the repository's tests, which are attacker code.
   """
 
-  alias RsolvCore.{ChangeSet, Text}
+  alias RsolvCore.{ChangeSet, Sidecars, Text}
 
   @enforce_keys [
     :framework,
@@ -48,7 +56,7 @@ defmodule RsolvCore.VerifyPlan do
     :red_digest,
     :policy_version
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [services: []]
 
   @type argv :: [String.t(), ...]
   @type t :: %__MODULE__{
@@ -65,7 +73,16 @@ defmodule RsolvCore.VerifyPlan do
           change_set_digest: String.t(),
           red_paths: [String.t()],
           red_digest: String.t(),
-          policy_version: String.t()
+          policy_version: String.t(),
+          services: [service()]
+        }
+  @type service :: %{
+          kind: String.t(),
+          major: pos_integer(),
+          user: String.t(),
+          db: String.t() | nil,
+          port: 1024..65_535,
+          aliases: [String.t()]
         }
 
   @frameworks ~w(jest pytest rspec ex_unit junit phpunit)
@@ -82,6 +99,11 @@ defmodule RsolvCore.VerifyPlan do
              change_set_digest red_paths red_digest policy_version)
           |> Enum.sort()
   @fields_v2 Enum.sort(@fields ++ ~w(test_prepare env))
+  @fields_v3 Enum.sort(@fields_v2 ++ ~w(services))
+  @max_services 1
+  @max_aliases 4
+  @pg_name ~r/\A[a-z_][a-z0-9_]{0,62}\z/
+  @label ~r/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
 
   @doc "Decodes and checks a plan's JSON form."
   @spec decode(term()) :: {:ok, t()} | {:error, :invalid_plan}
@@ -97,6 +119,17 @@ defmodule RsolvCore.VerifyPlan do
          true <- steps?(json["test_prepare"]) and env?(json["env"]),
          do: checked(json),
          else: (_invalid -> {:error, :invalid_plan})
+  end
+
+  def decode(%{"v" => 3} = json) do
+    with true <- json |> Map.keys() |> Enum.sort() == @fields_v3,
+         true <- steps?(json["test_prepare"]) and env?(json["env"]),
+         {:ok, services} <- services(json["services"]),
+         {:ok, plan} <- checked(json) do
+      {:ok, %{plan | services: services}}
+    else
+      _invalid -> {:error, :invalid_plan}
+    end
   end
 
   def decode(_json), do: {:error, :invalid_plan}
@@ -194,6 +227,45 @@ defmodule RsolvCore.VerifyPlan do
     do: Enum.all?(env, fn {key, value} -> key in @env_keys and value == "test" end)
 
   defp env?(_env), do: false
+
+  # ponytail: port uniqueness is vacuous while @max_services is 1; it is the
+  # §4 contract and holds once the cap rises.
+  defp services(list) when is_list(list) and length(list) <= @max_services do
+    decoded = Enum.map(list, &service/1)
+    ports = for {:ok, s} <- decoded, do: s.port
+
+    if Enum.all?(decoded, &match?({:ok, _}, &1)) and Enum.uniq(ports) == ports,
+      do: {:ok, Enum.map(decoded, &elem(&1, 1))},
+      else: :error
+  end
+
+  defp services(_list), do: :error
+
+  defp service(
+         %{
+           "kind" => kind,
+           "major" => major,
+           "user" => user,
+           "db" => db,
+           "port" => port,
+           "aliases" => aliases
+         } = service
+       )
+       when map_size(service) == 6 and is_integer(major) and is_integer(port) and
+              port in 1024..65_535 and is_list(aliases) and length(aliases) <= @max_aliases do
+    with {:ok, _entry} <- Sidecars.fetch(kind, major),
+         true <- pg_name?(user) and (is_nil(db) or pg_name?(db)),
+         true <- Enum.all?(aliases, &(is_binary(&1) and &1 =~ @label)),
+         true <- Enum.uniq(aliases) == aliases do
+      {:ok, %{kind: kind, major: major, user: user, db: db, port: port, aliases: aliases}}
+    else
+      _invalid -> :error
+    end
+  end
+
+  defp service(_service), do: :error
+
+  defp pg_name?(name), do: is_binary(name) and name =~ @pg_name
 
   defp timeout?(seconds), do: is_integer(seconds) and seconds in 1..@max_timeout_s
 end
