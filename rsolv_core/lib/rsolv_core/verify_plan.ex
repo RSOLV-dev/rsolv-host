@@ -251,8 +251,8 @@ defmodule RsolvCore.VerifyPlan do
            "aliases" => aliases
          } = service
        )
-       when map_size(service) == 6 and is_integer(major) and is_integer(port) and
-              port in 1024..65_535 and is_list(aliases) and length(aliases) <= @max_aliases do
+       when map_size(service) == 6 and port in 1024..65_535 and is_list(aliases) and
+              length(aliases) <= @max_aliases do
     with {:ok, _entry} <- Sidecars.fetch(kind, major),
          true <- pg_name?(user) and (is_nil(db) or pg_name?(db)),
          true <- Enum.all?(aliases, &(is_binary(&1) and &1 =~ @label)),
