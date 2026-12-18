@@ -560,6 +560,72 @@ defmodule RsolvHost.SidecarTest do
     end
   end
 
+  describe "the pin table guards the sink (start/2, pull/3)" do
+    @off_table "sha256:" <> String.duplicate("0", 64)
+
+    defp off_table(e), do: %{e | digests: Map.put(e.digests, "amd64", @off_table)}
+    defp unpinned_setting(e), do: %{e | settings: tl(e.settings)}
+
+    test "start/2 refuses an off-table digest before any docker call", %{entry: e} do
+      FakeExec.script([])
+      assert Sidecar.start(@svc, ctx(off_table(e))) == {:error, {:sidecar, :image}}
+      assert FakeExec.calls() == []
+    end
+
+    test "start/2 refuses an entry whose settings differ from the table", %{entry: e} do
+      FakeExec.script([])
+      assert Sidecar.start(@svc, ctx(unpinned_setting(e))) == {:error, {:sidecar, :image}}
+      assert FakeExec.calls() == []
+    end
+
+    test "start/2 refuses a pinned entry for another major than the service's", %{entry: e} do
+      FakeExec.script([])
+      assert Sidecar.start(%{@svc | major: 16}, ctx(e)) == {:error, {:sidecar, :image}}
+      assert FakeExec.calls() == []
+    end
+
+    test "start/2 refuses a pinned entry for another kind than the service's", %{entry: e} do
+      FakeExec.script([])
+      assert Sidecar.start(%{@svc | kind: "mysql"}, ctx(e)) == {:error, {:sidecar, :image}}
+      assert FakeExec.calls() == []
+    end
+
+    test "start/2 refuses a kind/major mismatch even when the test build allows unpinned entries",
+         %{entry: e} do
+      FakeExec.script([])
+
+      assert Sidecar.start(%{@svc | major: 16}, ctx(e, %{allow_unpinned: true})) ==
+               {:error, {:sidecar, :image}}
+
+      assert FakeExec.calls() == []
+    end
+
+    test "pull/3 refuses an off-table digest before any docker call", %{entry: e} do
+      FakeExec.script([])
+      assert Sidecar.pull(off_table(e), "amd64", FakeExec) == {:error, {:sidecar, :image}}
+      assert FakeExec.calls() == []
+    end
+
+    test "a test build may start an off-table entry only when asked (T10b's :sidecar_entry)",
+         %{entry: e} do
+      e = unpinned_setting(e)
+      assert {:ok, @id, _evidence} = start(@svc, ctx(e, %{allow_unpinned: true}))
+      [["create" | args] | _] = docker_calls()
+      refute "restart_after_crash=off" in args
+    end
+
+    test "a test build may pull an off-table entry only when asked", %{entry: e} do
+      e = off_table(e)
+      ref = e.image <> "@" <> @off_table
+
+      FakeExec.script([
+        {fn {"docker", ["image", "inspect" | _], _} -> true end, ok("amd64 [\"#{ref}\"]\n")}
+      ])
+
+      assert Sidecar.pull(e, "amd64", FakeExec, allow_unpinned: true) == :ok
+    end
+  end
+
   # FakeExec.script/1 registers the test process once, so each test scripts exactly once.
   describe "after_exec/1 (§2.4 step 6, after every TEST exec)" do
     @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
