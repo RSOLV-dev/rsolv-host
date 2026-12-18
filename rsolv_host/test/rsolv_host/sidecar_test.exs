@@ -223,7 +223,8 @@ defmodule RsolvHost.SidecarTest do
             "",
             "AMD64 [\"#{ref}\"]\n"
           ] do
-        assert pull(e, %{inspect: ok(out)}) == {:error, {:sidecar, :image}}, inspect(out)
+        assert isolated(fn -> pull(e, %{inspect: ok(out)}) end) == {:error, {:sidecar, :image}},
+               inspect(out)
       end
     end
 
@@ -239,7 +240,7 @@ defmodule RsolvHost.SidecarTest do
 
     property "never raises, whatever docker answers", %{entry: e} do
       check all(pull <- exec_result(), inspect <- exec_result(), max_runs: 200) do
-        result = pull(e, %{pull: pull, inspect: inspect})
+        result = isolated(fn -> pull(e, %{pull: pull, inspect: inspect}) end)
         assert result in [:ok, {:error, {:sidecar, :pull}}, {:error, {:sidecar, :image}}]
       end
     end
@@ -344,10 +345,13 @@ defmodule RsolvHost.SidecarTest do
     test ".Mounts must be exactly [] on one line", %{entry: e} do
       for out <- ["[] \n", "[]\n[]\n", "null\n", " []", "[]\n\n"] do
         assert {:error, {:sidecar, :mounts}, @id} =
-                 start(@svc, ctx(e), [
-                   {fn {"docker", ["inspect", "--format", "{{json .Mounts}}", _], _} -> true end,
-                    ok(out)}
-                 ]),
+                 isolated(fn ->
+                   start(@svc, ctx(e), [
+                     {fn {"docker", ["inspect", "--format", "{{json .Mounts}}", _], _} ->
+                        true
+                      end, ok(out)}
+                   ])
+                 end),
                inspect(out)
       end
     end
@@ -377,7 +381,6 @@ defmodule RsolvHost.SidecarTest do
           "|private \n",
           ""
         ] do
-      @who who
       @ns_id id
       @out out
       test "#{who} answering #{inspect(out)} is {:sidecar, :namespaces}", %{entry: e} do
@@ -540,14 +543,17 @@ defmodule RsolvHost.SidecarTest do
               max_runs: 150
             ) do
         result =
-          start(@svc, ctx(e, %{deadline: System.monotonic_time(:millisecond) - 1}), [
-            {fn {"docker", ["inspect", "--format", "{{json .Mounts}}", _], _} -> true end,
-             mounts},
-            {fn {"docker", ["inspect", "--format", "{{.HostConfig." <> _, _], _} -> true end, ns},
-            {fn {"docker", ["exec", _, "pg_isready" | _], _} -> true end, ready},
-            {fn {"docker", ["exec", _, "psql" | _], _} -> true end, evidence},
-            {fn {"docker", ["inspect", "--format", "{{.Image}}", _], _} -> true end, image}
-          ])
+          isolated(fn ->
+            start(@svc, ctx(e, %{deadline: System.monotonic_time(:millisecond) - 1}), [
+              {fn {"docker", ["inspect", "--format", "{{json .Mounts}}", _], _} -> true end,
+               mounts},
+              {fn {"docker", ["inspect", "--format", "{{.HostConfig." <> _, _], _} -> true end,
+               ns},
+              {fn {"docker", ["exec", _, "pg_isready" | _], _} -> true end, ready},
+              {fn {"docker", ["exec", _, "psql" | _], _} -> true end, evidence},
+              {fn {"docker", ["inspect", "--format", "{{.Image}}", _], _} -> true end, image}
+            ])
+          end)
 
         assert match?({:ok, @id, %{}}, result) or match?({:error, {_, _}, @id}, result)
       end
@@ -559,7 +565,7 @@ defmodule RsolvHost.SidecarTest do
     @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
     @svc_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"
 
-    defp state(test, svcs) when is_list(svcs) do
+    defp states(test, svcs) do
       ids = for n <- 1..length(svcs), do: "s#{n}"
 
       FakeExec.script(
@@ -574,7 +580,7 @@ defmodule RsolvHost.SidecarTest do
       Sidecar.after_exec(%{exec: FakeExec, test_id: "t", sidecar_ids: ids})
     end
 
-    defp state(test, svc), do: state(test, [svc])
+    defp state(test, svc), do: states(test, [svc])
 
     defp answer(out) when is_binary(out), do: ok(out)
     defp answer(result), do: result
@@ -602,7 +608,7 @@ defmodule RsolvHost.SidecarTest do
     test "the second of two sidecars dead is died",
       do:
         assert(
-          state("true false 0\n", ["true 0 0\n", "false 1 0\n"]) == {:died, {:sidecar, :died}}
+          states("true false 0\n", ["true 0 0\n", "false 1 0\n"]) == {:died, {:sidecar, :died}}
         )
 
     test "a TEST death is reported without asking about sidecars" do
@@ -653,7 +659,7 @@ defmodule RsolvHost.SidecarTest do
 
     property "never raises; an answer off the grammar is always {:sandbox, :inspect}" do
       check all(test <- exec_result(), svc <- exec_result(), max_runs: 300) do
-        result = state(test, svc)
+        result = isolated(fn -> state(test, svc) end)
 
         assert result in [
                  :ok,
@@ -663,7 +669,7 @@ defmodule RsolvHost.SidecarTest do
                  {:error, {:sandbox, :inspect}}
                ]
 
-        unless on_grammar?(test, ~r/\A(true|false) (true|false) -?\d+\n?\z/),
+        unless on_grammar?(test, ~r/\A(true|false) (true|false) -?\d{1,10}\n?\z/),
           do: assert(result == {:error, {:sandbox, :inspect}})
       end
     end
@@ -678,7 +684,10 @@ defmodule RsolvHost.SidecarTest do
               restarts <- integer(0..3),
               max_runs: 300
             ) do
-        result = state("#{running} #{oom} #{code}\n", "#{s_running} #{s_code} #{restarts}\n")
+        result =
+          isolated(fn ->
+            state("#{running} #{oom} #{code}\n", "#{s_running} #{s_code} #{restarts}\n")
+          end)
 
         expected =
           cond do
@@ -697,6 +706,10 @@ defmodule RsolvHost.SidecarTest do
     do: out =~ grammar
 
   defp on_grammar?(_result, _grammar), do: false
+
+  # FakeExec.script/1 registers its caller once, so a test that scripts more than
+  # once (a loop, a property) runs each script in its own process.
+  defp isolated(fun), do: fun |> Task.async() |> Task.await()
 
   defp ok(output, status \\ 0), do: {:ok, %{status: status, output: output}}
 
