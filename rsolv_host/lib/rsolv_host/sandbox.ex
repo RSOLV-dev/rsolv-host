@@ -33,6 +33,7 @@ defmodule RsolvHost.Sandbox do
     labels: %{},
     ids: %{},
     sidecar_ids: [],
+    sidecar_names: [],
     dirs: [],
     egress: :proxy
   ]
@@ -50,6 +51,7 @@ defmodule RsolvHost.Sandbox do
           labels: %{String.t() => String.t()},
           ids: %{optional(:sandbox | :proxy | :network) => String.t()},
           sidecar_ids: [String.t()],
+          sidecar_names: [String.t()],
           dirs: [Path.t()],
           egress: :proxy | :none
         }
@@ -87,6 +89,9 @@ defmodule RsolvHost.Sandbox do
   @pull_timeout_ms 900_000
   @kill_after_s "10"
   @host_grace_ms 30_000
+  # RsolvCore.VerifyPlan's grammars, checked again at this sink.
+  @alias ~r/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
+  @kind ~r/\A[a-z_][a-z0-9_]{0,62}\z/
   # owner/name, as GitHub allows them: label values never carry more.
   @repository ~r/\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}\z/
 
@@ -95,7 +100,7 @@ defmodule RsolvHost.Sandbox do
   `:copy_dir`, `:home_dir`, `:uid`, `:gid`, `:proxy_ip`, `:image` and
   optionally `:egress`, `:labels` (label => value), `:read_only` and
   `:services` (the plan's, RFC-151: any makes TEST's limits D5's and maps
-  each alias to its loopback).
+  each alias to its loopback; `start/1` checks their grammar first).
   """
   @spec run_args(map()) :: [String.t()]
   def run_args(opts) do
@@ -129,6 +134,14 @@ defmodule RsolvHost.Sandbox do
       ["-v", opts.copy_dir <> ":/work", "-v", opts.home_dir <> ":/opt/home", "-w", "/work"] ++
       ["--entrypoint", "sleep", opts.image, "86400"]
   end
+
+  @doc """
+  The name of TEST's sidecar for `svc`: `<TEST's name>-svc-<kind>`. Teardown
+  removes and confirms it by this name too, so a sidecar whose `docker create`
+  answered no ID is never left behind.
+  """
+  @spec sidecar_name(t(), %{kind: String.t()}) :: String.t()
+  def sidecar_name(sbx, %{kind: kind}), do: sbx.container <> "-svc-" <> kind
 
   @doc "TEST's memory limit, in MiB, on a sidecar plan (RFC-151 D5)."
   @spec sidecar_test_memory_mib() :: pos_integer()
@@ -202,7 +215,10 @@ defmodule RsolvHost.Sandbox do
     rsolv = Path.join(Keyword.fetch!(opts, :runner_temp), "rsolv")
     name = Keyword.fetch!(opts, :name)
 
+    services = Keyword.get(opts, :services, [])
+
     with :ok <- pinned(image),
+         :ok <- services(services, egress),
          {:ok, home, owned} <- start_home(opts) do
       sbx = %__MODULE__{
         dirs: owned ++ [Path.join(rsolv, "proxy-" <> name)],
@@ -218,7 +234,7 @@ defmodule RsolvHost.Sandbox do
         egress: egress
       }
 
-      start(sbx, image, opts)
+      start(%{sbx | sidecar_names: Enum.map(services, &sidecar_name(sbx, &1))}, image, opts)
     end
   end
 
@@ -307,6 +323,26 @@ defmodule RsolvHost.Sandbox do
         {:error, :sandbox_image_unpinned}
     end
   end
+
+  # A sidecar joins TEST's network namespace: with the proxy's network it would
+  # have the proxy's route. Aliases become --add-host values, kinds container names.
+  defp services([], _egress), do: :ok
+
+  defp services(_services, egress) when egress != :none,
+    do: {:error, {:sandbox_setup, :services_egress}}
+
+  defp services(services, :none) do
+    if Enum.all?(services, &service?/1),
+      do: :ok,
+      else: {:error, {:sandbox_setup, :services}}
+  end
+
+  defp service?(%{kind: kind, aliases: aliases}) when is_binary(kind) and is_list(aliases) do
+    kind =~ @kind and Enum.uniq(aliases) == aliases and
+      Enum.all?(aliases, &(is_binary(&1) and &1 =~ @alias))
+  end
+
+  defp service?(_service), do: false
 
   # A HOME it was given is mounted, never removed; otherwise it makes one,
   # which `stop/2` removes. One already there is a setup failure, and stays.
@@ -682,7 +718,7 @@ defmodule RsolvHost.Sandbox do
   def stop(nil, _io), do: :ok
 
   def stop(sbx, io) do
-    removed = remove(sbx.exec, rm(sbx), containers(sbx))
+    removed = remove_all(sbx, fn -> @setup_timeout_ms end)
 
     remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]))
 
@@ -708,11 +744,11 @@ defmodule RsolvHost.Sandbox do
   def stop_confirmed(nil, _io, _deadline), do: :ok
 
   def stop_confirmed(%__MODULE__{ids: %{sandbox: _}} = sbx, io, deadline) do
-    ids = containers(sbx)
+    ids = Enum.uniq(sbx.sidecar_ids ++ containers(sbx))
     # 60 s per call, or what's left before the deadline.
     limit = fn -> @setup_timeout_ms |> within(deadline) |> elem(0) end
 
-    with :ok <- remove(sbx.exec, rm(sbx), ids, limit.()),
+    with :ok <- remove_all(sbx, limit),
          true <- Enum.all?(ids, &gone?(sbx.exec, &1, limit.())) do
       remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]), limit.())
       Enum.each(sbx.dirs, &remove_dir(&1, io))
@@ -723,13 +759,21 @@ defmodule RsolvHost.Sandbox do
 
   def stop_confirmed(_unrecorded, _io, _deadline), do: :error
 
-  # Sidecars first: they live in the sandbox's network namespace.
+  # Docker's CLI removes an rm's arguments in parallel, and one container named
+  # twice (by ID and by name) fails as "already in progress". So the recorded
+  # sidecar IDs go first, alone; then each sidecar by name (`rm -f` of a name
+  # that's gone exits 0), the sandbox and its proxy.
+  defp remove_all(sbx, limit) do
+    with :ok <- remove(sbx.exec, ["rm", "-f", "-v"], Enum.uniq(sbx.sidecar_ids), limit.()),
+         do: remove(sbx.exec, rm(sbx), containers(sbx), limit.())
+  end
+
   defp containers(sbx),
-    do: sbx.sidecar_ids ++ Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
+    do: Enum.uniq(sbx.sidecar_names) ++ Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
 
   # A sidecar's VOLUME without its tmpfs would be an anonymous volume that
   # outlives `rm -f`; without sidecars the call is host 0.2.2's.
-  defp rm(%{sidecar_ids: []}), do: ["rm", "-f"]
+  defp rm(%{sidecar_ids: [], sidecar_names: []}), do: ["rm", "-f"]
   defp rm(_sbx), do: ["rm", "-f", "-v"]
 
   defp gone?(_exec, _id, 0), do: false
