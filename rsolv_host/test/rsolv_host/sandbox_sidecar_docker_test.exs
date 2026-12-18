@@ -64,7 +64,11 @@ defmodule RsolvHost.SandboxSidecarDockerTest do
     host = "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.OomScoreAdj}}"
     mib = Sandbox.sidecar_test_memory_mib() * 1024 * 1024
     assert {"#{mib} #{mib} 1000\n", 0} == docker(["inspect", "--format", host, test_id])
-    assert [_anonymous] = volumes() -- before
+    {mounts, 0} = docker(["inspect", "--format", "{{range .Mounts}}{{.Name}} {{end}}", test_id])
+    assert [anonymous] = String.split(mounts)
+    assert volumes() -- before == [anonymous]
+    # Removed by name if teardown leaves it (a failed run, or a mutation dropping -v).
+    on_exit(fn -> docker(["volume", "rm", anonymous]) end)
 
     assert {:ok, id, _evidence} =
              Sidecar.start(svc, %{
