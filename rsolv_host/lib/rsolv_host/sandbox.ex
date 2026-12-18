@@ -55,6 +55,8 @@ defmodule RsolvHost.Sandbox do
   # bind-mounted copy and HOME have no portable disk quota.
   @limits ["--memory", "4g", "--memory-swap", "4g", "--cpus", "2"]
   @tmp "/tmp:exec,size=1g"
+  # RFC-151 D5: TEST's memory when a sidecar shares its namespace.
+  @sidecar_test_memory_mib 3584
   # Docker keeps no log of a container's stdout: the host reads only exec
   # output, under its caps, and a json-file log (which a sandbox can write
   # through /proc/1/fd/1) is on the runner's disk, unrotated and unmeasured.
@@ -108,6 +110,10 @@ defmodule RsolvHost.Sandbox do
       ["-v", opts.copy_dir <> ":/work", "-v", opts.home_dir <> ":/opt/home", "-w", "/work"] ++
       ["--entrypoint", "sleep", opts.image, "86400"]
   end
+
+  @doc "TEST's memory limit, in MiB, on a sidecar plan (RFC-151 D5)."
+  @spec sidecar_test_memory_mib() :: pos_integer()
+  def sidecar_test_memory_mib, do: @sidecar_test_memory_mib
 
   defp labels(labels),
     do: for({key, value} <- Enum.sort(labels), arg <- ["--label", key <> "=" <> value], do: arg)
