@@ -82,7 +82,7 @@ defmodule RsolvHost.SandboxSidecarDockerTest do
                deadline: System.monotonic_time(:millisecond) + 120_000
              })
 
-    sbx = %{sbx | sidecar_ids: [id]}
+    sbx = Sandbox.record_sidecar(sbx, sidecar_name, id)
     psql = ["psql", "-h", "db", "-U", "postgres", "-At", "-c", "SELECT 1"]
     assert {:ok, %{status: 0, output: "1\n"}} = Sandbox.exec(sbx, psql, timeout_ms: 30_000)
 

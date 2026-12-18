@@ -921,7 +921,10 @@ defmodule RsolvHost.SandboxTest do
     end
 
     test "with one, TEST has 3584m, private IPC, adj 1000 and an --add-host per alias, and still no network" do
-      args = Sandbox.run_args(Map.put(@base, :services, [%{aliases: ["postgres", "db"]}]))
+      args =
+        Sandbox.run_args(
+          Map.put(@base, :services, [%{kind: "postgres", aliases: ["postgres", "db"]}])
+        )
 
       for pair <- [
             ["--memory", "3584m"],
@@ -943,11 +946,33 @@ defmodule RsolvHost.SandboxTest do
     test "gives every alias of every service its own --add-host" do
       args =
         Sandbox.run_args(
-          Map.put(@base, :services, [%{aliases: ["postgres"]}, %{aliases: ["db", "pg"]}])
+          Map.put(@base, :services, [
+            %{kind: "postgres", aliases: ["postgres"]},
+            %{kind: "redis", aliases: ["db", "pg"]}
+          ])
         )
 
       assert for([flag, host] <- pairs(args), flag == "--add-host", do: host) ==
                ["postgres:127.0.0.1", "db:127.0.0.1", "pg:127.0.0.1"]
+    end
+
+    test "raises on services with a network, or off the grammar: start/1 refuses them first (review #30)" do
+      for egress <- [:proxy, nil] do
+        opts = %{@base | egress: egress, network: "net", proxy_ip: "172.18.0.2"}
+
+        assert_raise ArgumentError, fn ->
+          Sandbox.run_args(Map.put(opts, :services, [%{kind: "postgres", aliases: ["db"]}]))
+        end
+      end
+
+      for svc <- [
+            %{kind: "postgres", aliases: ["db:1.2.3.4"]},
+            %{kind: "postgres", aliases: ["-x"]},
+            %{kind: "../x", aliases: []},
+            %{aliases: ["db"]}
+          ] do
+        assert_raise ArgumentError, fn -> Sandbox.run_args(Map.put(@base, :services, [svc])) end
+      end
     end
   end
 
@@ -967,7 +992,7 @@ defmodule RsolvHost.SandboxTest do
       run = List.last(docker_args())
       assert ["--add-host", "postgres:127.0.0.1"] in pairs(run)
       assert ["--memory", "3584m"] in pairs(run)
-      assert sbx.sidecar_ids == []
+      assert sbx.sidecars == %{"rsolv-41-7-work-svc-postgres" => nil}
     end
 
     @svc %{kind: "postgres", aliases: ["db"]}
@@ -1037,41 +1062,84 @@ defmodule RsolvHost.SandboxTest do
     end
   end
 
-  describe "teardown of a sidecar whose ID was never recorded (review #30)" do
-    defp with_service(dir) do
-      opts = start_opts(dir, egress: :none, read_only: true, services: [@svc])
-      {:ok, sbx} = Sandbox.start(opts)
+  describe "teardown with sidecars (RFC-151 §2.4 step 7; review #30)" do
+    defp with_services(dir, kinds) do
+      services = for kind <- kinds, do: %{kind: kind, aliases: []}
+
+      {:ok, sbx} =
+        Sandbox.start(start_opts(dir, egress: :none, read_only: true, services: services))
+
       sbx
     end
+
+    defp test_id, do: FakeExec.docker_id("rsolv-41-7-work")
+    defp sidecar(kind), do: "rsolv-41-7-work-svc-" <> kind
+    defp sidecar_id(kind), do: FakeExec.docker_id(sidecar(kind))
+    defp home(dir), do: Path.join([dir, "rsolv", "home-rsolv-41-7-work"])
+    defp inspected(id), do: ["inspect", "--type", "container", "--format", "{{.Id}}", id]
+    defp rms, do: for(["rm" | _] = rm <- docker_args(), do: rm)
 
     test "sidecar_name/2 is TEST's name and the service's kind", %{tmp_dir: dir} do
       FakeExec.script([])
 
-      assert Sandbox.sidecar_name(with_service(dir), @svc) == "rsolv-41-7-work-svc-postgres"
+      assert Sandbox.sidecar_name(with_services(dir, []), %{kind: "postgres"}) ==
+               "rsolv-41-7-work-svc-postgres"
     end
 
-    test "stop_confirmed/3 removes and confirms each service's sidecar by name", %{tmp_dir: dir} do
+    test "record_sidecar/3 records only a container ID, and only for a sidecar it named",
+         %{tmp_dir: dir} do
+      FakeExec.script([])
+      sbx = with_services(dir, ["postgres"])
+      id = sidecar_id("postgres")
+
+      assert Sandbox.record_sidecar(sbx, sidecar("postgres"), id).sidecars ==
+               %{sidecar("postgres") => id}
+
+      for answer <- [sidecar("postgres"), "", String.upcase(id), id <> "\n", "abc"],
+          do: assert(Sandbox.record_sidecar(sbx, sidecar("postgres"), answer) == sbx)
+
+      assert Sandbox.record_sidecar(sbx, sidecar("redis"), id) == sbx
+      assert Sandbox.sidecar_ids(Sandbox.record_sidecar(sbx, sidecar("postgres"), id)) == [id]
+      assert Sandbox.sidecar_ids(sbx) == []
+    end
+
+    test "removes a recorded sidecar by its ID alone, with -v, then confirms it and TEST gone",
+         %{tmp_dir: dir} do
       FakeExec.script([gone()])
-      sbx = with_service(dir)
-      test_id = FakeExec.docker_id("rsolv-41-7-work")
+
+      sbx =
+        Sandbox.record_sidecar(
+          with_services(dir, ["postgres"]),
+          sidecar("postgres"),
+          sidecar_id("postgres")
+        )
 
       assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
 
       assert Enum.take(docker_args(), -3) == [
-               ["rm", "-f", "-v", "rsolv-41-7-work-svc-postgres", test_id],
-               [
-                 "inspect",
-                 "--type",
-                 "container",
-                 "--format",
-                 "{{.Id}}",
-                 "rsolv-41-7-work-svc-postgres"
-               ],
-               ["inspect", "--type", "container", "--format", "{{.Id}}", test_id]
+               ["rm", "-f", "-v", sidecar_id("postgres"), test_id()],
+               inspected(sidecar_id("postgres")),
+               inspected(test_id())
+             ]
+
+      refute sidecar("postgres") in List.flatten(docker_args())
+      refute File.exists?(home(dir))
+    end
+
+    test "removes and confirms by name a sidecar whose ID was never recorded", %{tmp_dir: dir} do
+      FakeExec.script([gone()])
+      sbx = with_services(dir, ["postgres"])
+
+      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
+
+      assert Enum.take(docker_args(), -3) == [
+               ["rm", "-f", "-v", sidecar("postgres"), test_id()],
+               inspected(sidecar("postgres")),
+               inspected(test_id())
              ]
     end
 
-    test "stop_confirmed/3 is :error, and keeps every directory, while the named sidecar is there",
+    test "is :error, and keeps every directory, while an unrecorded sidecar is there by name",
          %{tmp_dir: dir} do
       # Sidecar.start/2's create timed out: a container by its name exists, and no ID was recorded.
       FakeExec.script([
@@ -1082,71 +1150,84 @@ defmodule RsolvHost.SandboxTest do
         gone()
       ])
 
-      sbx = with_service(dir)
-
-      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :error
-      assert File.dir?(Path.join([dir, "rsolv", "home-rsolv-41-7-work"]))
+      assert Sandbox.stop_confirmed(with_services(dir, ["postgres"]), :stdio, nil) == :error
+      assert File.dir?(home(dir))
     end
 
-    test "stop/2 removes the named sidecar too", %{tmp_dir: dir} do
-      FakeExec.script([])
-      sbx = with_service(dir)
-
-      assert Sandbox.stop(sbx) == :ok
-
-      assert List.last(docker_args()) ==
-               [
-                 "rm",
-                 "-f",
-                 "-v",
-                 "rsolv-41-7-work-svc-postgres",
-                 FakeExec.docker_id("rsolv-41-7-work")
-               ]
-    end
-  end
-
-  describe "teardown with sidecars (RFC-151 §2.4 step 7)" do
-    defp with_sidecars(dir, sidecar_ids) do
-      {:ok, sbx} = Sandbox.start(start_opts(dir, egress: :none, read_only: true))
-      %{sbx | sidecar_ids: sidecar_ids}
-    end
-
-    defp test_id, do: FakeExec.docker_id("rsolv-41-7-work")
-    defp home(dir), do: Path.join([dir, "rsolv", "home-rsolv-41-7-work"])
-
-    test "stop_confirmed/3 removes sidecars first, with -v, and confirms every ID", %{
-      tmp_dir: dir
-    } do
-      FakeExec.script([gone()])
-      sbx = with_sidecars(dir, ["S"])
-
-      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
-
-      assert Enum.take(docker_args(), -4) == [
-               ["rm", "-f", "-v", "S"],
-               ["rm", "-f", "-v", test_id()],
-               ["inspect", "--type", "container", "--format", "{{.Id}}", "S"],
-               ["inspect", "--type", "container", "--format", "{{.Id}}", test_id()]
-             ]
-
-      refute File.exists?(home(dir))
-    end
-
-    test "stop_confirmed/3 is :error, and keeps every directory, while a sidecar isn't confirmed gone",
+    test "is :ok when an engine's rm -f answers no such container for an unrecorded name",
          %{tmp_dir: dir} do
       FakeExec.script([
-        {fn {"docker", ["inspect", "--type", "container", _, _, "S"], _} -> true end, ok("S\n")},
+        {fn {"docker", ["rm" | _], _} -> true end,
+         {:ok,
+          %{
+            status: 1,
+            output:
+              "Error response from daemon: No such container: rsolv-41-7-work-svc-postgres\n"
+          }}},
         gone()
       ])
 
-      sbx = with_sidecars(dir, ["S"])
+      assert Sandbox.stop_confirmed(with_services(dir, ["postgres"]), :stdio, nil) == :ok
+      refute File.exists?(home(dir))
+    end
+
+    for {label, output} <- [
+          {"a recorded ID's", quote(do: "Error: No such container: #{test_id()}\n")},
+          {"another name's", quote(do: "Error: No such container: rsolv-41-7-work-svc-redis\n")},
+          {"a prefix of the name's",
+           quote(do: "Error: No such container: rsolv-41-7-work-svc\n")},
+          {"that answer and another error's",
+           quote(
+             do:
+               "Error: No such container: rsolv-41-7-work-svc-postgres\nError: removal in progress\n"
+           )},
+          {"nothing at all", quote(do: "")}
+        ] do
+      test "is :error when rm -f fails with #{label} answer", %{tmp_dir: dir} do
+        FakeExec.script([
+          {fn {"docker", ["rm" | _], _} -> true end,
+           {:ok, %{status: 1, output: unquote(output)}}},
+          gone()
+        ])
+
+        assert Sandbox.stop_confirmed(with_services(dir, ["postgres"]), :stdio, nil) == :error
+        assert File.dir?(home(dir))
+      end
+    end
+
+    test "a failed rm has still asked Docker to remove every container, in one rm",
+         %{tmp_dir: dir} do
+      FakeExec.script([
+        {fn {"docker", ["rm", "-f" | _], _} -> true end, {:error, :timeout}},
+        gone()
+      ])
+
+      sbx =
+        dir
+        |> with_services(["postgres", "redis"])
+        |> Sandbox.record_sidecar(sidecar("redis"), sidecar_id("redis"))
+
+      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :error
+
+      assert rms() == [["rm", "-f", "-v", sidecar("postgres"), sidecar_id("redis"), test_id()]]
+      assert File.dir?(home(dir))
+    end
+
+    test "is :error, and keeps every directory, when the network isn't removed", %{tmp_dir: dir} do
+      FakeExec.script(
+        [
+          {fn {"docker", ["network", "rm" | _], _} -> true end, {:ok, %{status: 1, output: ""}}},
+          gone()
+        ] ++ inspect_rules()
+      )
+
+      {:ok, sbx} = Sandbox.start(start_opts(dir))
 
       assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :error
       assert File.dir?(home(dir))
     end
 
-    property "stop_confirmed/3 is :ok exactly when Docker confirms every sidecar and TEST gone",
-             %{tmp_dir: dir} do
+    property "is :ok exactly when Docker confirms every sidecar and TEST gone", %{tmp_dir: dir} do
       answers =
         one_of([
           constant(:gone),
@@ -1157,35 +1238,49 @@ defmodule RsolvHost.SandboxTest do
         ])
 
       check all(
-              ids <- uniq_list_of(string(?a..?f, length: 64), max_length: 3),
-              verdicts <- list_of(answers, length: length(ids)),
+              picks <- list_of(boolean(), length: 3),
+              kinds = for({kind, true} <- Enum.zip(~w(mysql postgres redis), picks), do: kind),
+              recorded <- list_of(boolean(), length: length(kinds)),
+              verdicts <- list_of(answers, length: length(kinds)),
               test_verdict <- answers,
               max_runs: 100
             ) do
-        verdict = Map.new([{test_id(), test_verdict} | Enum.zip(ids, verdicts)])
+        targets =
+          for {kind, rec?} <- Enum.zip(kinds, recorded),
+              do: if(rec?, do: sidecar_id(kind), else: sidecar(kind))
+
+        verdict = Map.new([{test_id(), test_verdict} | Enum.zip(targets, verdicts)])
         sub = Path.join(dir, Base.encode16(:crypto.strong_rand_bytes(6)))
         File.mkdir_p!(sub)
         expected = if Enum.all?(Map.values(verdict), &(&1 == :gone)), do: :ok, else: :error
 
         # One FakeExec script per process: each run gets its own.
-        {result, rm} =
+        {result, rms} =
           Task.await(
             Task.async(fn ->
               script_verdicts(verdict)
-              sbx = with_sidecars(sub, ids)
-              result = Sandbox.stop_confirmed(sbx, :stdio, nil)
-              {result, Enum.filter(docker_args(), &match?(["rm" | _], &1))}
+              sbx = with_services(sub, kinds)
+
+              sbx =
+                for {kind, true} <- Enum.zip(kinds, recorded),
+                    reduce: sbx,
+                    do: (sbx -> Sandbox.record_sidecar(sbx, sidecar(kind), sidecar_id(kind)))
+
+              {Sandbox.stop_confirmed(sbx, :stdio, nil), rms()}
             end)
           )
 
         assert result == expected
         assert File.dir?(home(sub)) == (expected == :error)
 
-        assert rm ==
-                 if(ids == [],
-                   do: [["rm", "-f", test_id()]],
-                   else: [["rm", "-f", "-v" | ids], ["rm", "-f", "-v", test_id()]]
-                 )
+        # Sidecars in name order, each by its ID if recorded, else by name.
+        in_order =
+          for {_name, target} <- Enum.sort(Enum.zip(Enum.map(kinds, &sidecar/1), targets)),
+              do: target
+
+        assert rms == [
+                 ["rm", "-f" | if(kinds == [], do: [], else: ["-v"])] ++ in_order ++ [test_id()]
+               ]
       end
     end
 
@@ -1204,58 +1299,23 @@ defmodule RsolvHost.SandboxTest do
       ])
     end
 
-    test "stop/2 removes sidecars first, with -v", %{tmp_dir: dir} do
+    test "stop/2 removes each sidecar by its ID or else its name, with -v", %{tmp_dir: dir} do
       FakeExec.script([])
-      sbx = with_sidecars(dir, ["S1", "S2"])
+
+      sbx =
+        dir
+        |> with_services(["postgres", "redis"])
+        |> Sandbox.record_sidecar(sidecar("redis"), sidecar_id("redis"))
 
       assert Sandbox.stop(sbx) == :ok
-
-      assert Enum.take(docker_args(), -2) == [
-               ["rm", "-f", "-v", "S1", "S2"],
-               ["rm", "-f", "-v", test_id()]
-             ]
-    end
-
-    # Docker's CLI removes its arguments in parallel: one container named twice
-    # in one rm (by ID and by name, or twice by ID) fails with "removal ... is
-    # already in progress" (measured on 29.10.1).
-    test "never names one container twice in one rm (review #30)", %{tmp_dir: dir} do
-      name = "rsolv-41-7-work-svc-postgres"
-
-      FakeExec.script([
-        {fn {"docker", ["rm" | args], _} ->
-           Enum.uniq(args) != args or ("S" in args and name in args)
-         end,
-         {:ok,
-          %{
-            status: 1,
-            output: "Error response from daemon: removal of container S is already in progress\n"
-          }}},
-        gone()
-      ])
-
-      {:ok, sbx} =
-        Sandbox.start(start_opts(dir, egress: :none, read_only: true, services: [@svc]))
-
-      sbx = %{sbx | sidecar_ids: ["S", "S"]}
-
-      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
-      assert Sandbox.stop(sbx) == :ok
-
-      assert for(["rm" | _] = rm <- docker_args(), do: rm) ==
-               List.duplicate(
-                 [["rm", "-f", "-v", "S"], ["rm", "-f", "-v", name, test_id()]],
-                 2
-               )
-               |> Enum.concat()
+      assert rms() == [["rm", "-f", "-v", sidecar("postgres"), sidecar_id("redis"), test_id()]]
     end
 
     test "without sidecars, teardown keeps host 0.2.2's rm", %{tmp_dir: dir} do
       FakeExec.script([gone()])
-      sbx = with_sidecars(dir, [])
 
-      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
-      assert ["rm", "-f", test_id()] in docker_args()
+      assert Sandbox.stop_confirmed(with_services(dir, []), :stdio, nil) == :ok
+      assert rms() == [["rm", "-f", test_id()]]
     end
   end
 end
