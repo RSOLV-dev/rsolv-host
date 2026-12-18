@@ -70,6 +70,63 @@ defmodule RsolvHost.SidecarHost do
   defp admitted?(_major, _minor, _patch), do: false
 
   @doc """
+  Reads the facts (`docker version`, `docker info`, /proc/meminfo, and
+  `RUNNER_ENVIRONMENT` from `env`) and judges them. `{:ok, arch}` is the
+  daemon's architecture (`amd64` or `arm64`, as the pin table names it), which
+  the sidecar's pull and create use. Facts that can't be read are refused as
+  `engine:unreadable`. Option `:meminfo` replaces the /proc/meminfo read.
+  """
+  @spec check(map(), module(), keyword()) :: {:ok, String.t()} | refusal()
+  def check(env, exec, opts \\ []) do
+    meminfo = Keyword.get(opts, :meminfo, fn -> File.read("/proc/meminfo") end)
+
+    with {:ok, facts} <- facts(env, exec, meminfo),
+         :ok <- verdict(facts),
+         do: {:ok, facts.arch}
+  end
+
+  @json_format "{{json .}}"
+  @docker_timeout_ms 30_000
+
+  defp facts(env, exec, meminfo) do
+    with {:ok, version} <- docker_json(exec, "version"),
+         {:ok, info} <- docker_json(exec, "info"),
+         {:ok, text} <- meminfo.(),
+         {:ok, mib} <- mem_total_mib(text) do
+      {:ok,
+       %{
+         runner_environment: env["RUNNER_ENVIRONMENT"],
+         arch: get_in(version, ["Server", "Arch"]),
+         engine: get_in(version, ["Server", "Version"]),
+         runc: component(version, "runc"),
+         seccomp:
+           Enum.any?(List.wrap(info["SecurityOptions"]), &String.contains?(&1, "name=seccomp")),
+         cgroup: info["CgroupVersion"],
+         mem_total_mib: mib
+       }}
+    else
+      _unreadable -> refuse("engine:unreadable")
+    end
+  end
+
+  defp docker_json(exec, command) do
+    with {:ok, %{status: 0, output: output}} <-
+           exec.run("docker", [command, "--format", @json_format], timeout_ms: @docker_timeout_ms),
+         {:ok, %{} = json} <- JSON.decode(output) do
+      {:ok, json}
+    else
+      _failed_or_not_an_object -> :error
+    end
+  end
+
+  defp component(version, name) do
+    version
+    |> get_in(["Server", "Components"])
+    |> List.wrap()
+    |> Enum.find_value(&(&1["Name"] == name && &1["Version"]))
+  end
+
+  @doc """
   Judges facts already read, in §2.5's order: the first failing precondition
   names the refusal.
   """
