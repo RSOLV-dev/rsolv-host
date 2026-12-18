@@ -796,21 +796,28 @@ defmodule RsolvHost.Sandbox do
       for({name, id} <- Enum.sort(sbx.sidecars), do: id || name) ++
         Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
 
-  # An engine may answer an `rm -f` of a name that's gone with an error: that
-  # answer, exactly, for a sidecar with no recorded ID, is no failure.
+  # An engine may answer an `rm -f` of a name that's gone with an error. Exec
+  # merges stdout into stderr, so the answer also echoes each container it did
+  # remove. A failure whose every line is one of the containers passed, or
+  # exactly that error for a passed sidecar name with no recorded ID, and at
+  # least one such error, is no failure; `gone?/3` then confirms each.
   defp remove_all(sbx, limit_ms) do
     names = for {name, nil} <- sbx.sidecars, do: name
+    targets = containers(sbx)
 
-    case remove_answer(sbx.exec, rm(sbx), containers(sbx), limit_ms) do
+    case remove_answer(sbx.exec, rm(sbx), targets, limit_ms) do
       :ok -> :ok
-      {:failed, output} -> only_gone(output, names)
+      {:failed, output} -> only_gone(output, names, targets)
     end
   end
 
-  defp only_gone(output, names) do
+  defp only_gone(output, names, targets) do
     lines = String.split(output, "\n", trim: true)
 
-    if lines != [] and Enum.all?(lines, &no_such?(&1, names)), do: :ok, else: :error
+    if Enum.any?(lines, &no_such?(&1, names)) and
+         Enum.all?(lines, &(&1 in targets or no_such?(&1, names))),
+       do: :ok,
+       else: :error
   end
 
   defp no_such?(line, names) do
