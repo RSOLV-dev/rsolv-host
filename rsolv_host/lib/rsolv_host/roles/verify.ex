@@ -140,8 +140,10 @@ defmodule RsolvHost.Roles.Verify do
   # Before any sandbox, nothing needs clamping: the token exchange and four
   # platform calls (each at most 4 attempts of 30 s connect and 120 s
   # receive, and 3 waits of at most 60 s: 13) and the base-facts read (5)
-  # take at most 70, before the sandboxes' deadline at 95 (`@reserve_ms`
-  # before the budget). RED gets half of what's left when it starts and
+  # take at most 70; on a sidecar plan, the host check (two docker calls of
+  # at most 30 s: 1) and the image pull and check (15, `Sidecar.pull/3`)
+  # make it 86, before the sandboxes' deadline at 95 (`@reserve_ms` before
+  # the budget). RED gets half of what's left when it starts and
   # GREEN the rest. Within a side every stage's own limit is clamped to the
   # side's deadline: BUILD's copy of the checkout (10), its setup and image
   # pulls, bootstrap (15), install (up to 60) and prepare (5); the two
