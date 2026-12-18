@@ -1176,6 +1176,8 @@ defmodule RsolvHost.SandboxTest do
           {"another name's", quote(do: "Error: No such container: rsolv-41-7-work-svc-redis\n")},
           {"a prefix of the name's",
            quote(do: "Error: No such container: rsolv-41-7-work-svc\n")},
+          {"a longer name's",
+           quote(do: "Error: No such container: rsolv-41-7-work-svc-postgresql\n")},
           {"that answer and another error's",
            quote(
              do:
