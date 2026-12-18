@@ -284,7 +284,7 @@ defmodule RsolvHost.Roles.ScanTest do
       end
     end
 
-    test "a duplicated path is null: the count and total would be wrong" do
+    test "a duplicated path is null: the count would be wrong" do
       assert Scan.ci_workflows([wf("ci.yml", 1), wf("ci.yml", 1)]) == nil
     end
 
