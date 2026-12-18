@@ -619,7 +619,7 @@ defmodule RsolvHost.SidecarTest do
     end
   end
 
-  describe "the pin table guards the sink (start/2, pull/3)" do
+  describe "the pin table guards the sink (start/2, pull/5)" do
     @off_table "sha256:" <> String.duplicate("0", 64)
 
     defp off_table(e), do: %{e | digests: Map.put(e.digests, "amd64", @off_table)}
