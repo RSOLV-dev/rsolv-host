@@ -1003,6 +1003,19 @@ defmodule RsolvHost.SandboxTest do
       end
     end
 
+    test "accepts a service with no aliases, as the plan allows", %{tmp_dir: dir} do
+      FakeExec.script([])
+
+      opts =
+        start_opts(dir,
+          egress: :none,
+          read_only: true,
+          services: [%{kind: "postgres", aliases: []}]
+        )
+
+      assert {:ok, _sbx} = Sandbox.start(opts)
+    end
+
     property "refuses every alias off the DNS-label grammar (review #30)", %{tmp_dir: dir} do
       check all(alias <- string(:printable, max_length: 70), max_runs: 200) do
         valid? = alias =~ ~r/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
