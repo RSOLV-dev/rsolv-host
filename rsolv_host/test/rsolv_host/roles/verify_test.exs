@@ -676,7 +676,7 @@ defmodule RsolvHost.Roles.VerifyTest do
 
       assert [
                {"docker", ["ps", "-a" | ps], _},
-               {"docker", ["rm", "-f", "aaa"], _},
+               {"docker", ["rm", "-f", "-v", "aaa"], _},
                {"docker", ["network", "ls" | ls], _},
                {"docker", ["network", "rm", "nnn"], _} | _
              ] = docker_calls()
