@@ -1,5 +1,6 @@
 defmodule RsolvHost.Roles.ScanTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import RsolvHost.PlatformStub, only: [body: 1]
 
@@ -66,7 +67,7 @@ defmodule RsolvHost.Roles.ScanTest do
   end
 
   # The scanner: reads the config frame, files issues for `titles`, then reports done.
-  defp scanner(titles) do
+  defp scanner(titles, extra \\ %{}) do
     test = self()
 
     sim =
@@ -93,6 +94,8 @@ defmodule RsolvHost.Roles.ScanTest do
           "manifest_files" => %{"Gemfile" => "x"},
           "files_scanned" => 12
         }
+
+        done = Map.merge(done, extra)
 
         send(test, {self(), {:data, Frame.encode(%{"call" => "done", "args" => done})}})
       end)
@@ -190,6 +193,142 @@ defmodule RsolvHost.Roles.ScanTest do
       assert result == {:error, {:github, 403, :forbidden}}
       assert RsolvHost.Outcome.exit_code(result) == 2
       refute_received {:registered, _}
+    end
+  end
+
+  describe "run/3 relays the scan's ci_workflows (RFC-151 §5.2)" do
+    test "a valid listing reaches the register body unchanged", context do
+      platform()
+      github()
+      listing = [%{"path" => ".github/workflows/ci.yml", "bytes" => 120}]
+      scanner(["SQL injection in a.rb:3"], %{"ci_workflows" => listing})
+
+      assert Scan.run(%{}, context.env, deps(context)) == :ok
+      assert_received {:registered, %{"ci_workflows" => ^listing}}
+    end
+
+    test "null is relayed as null, never as an empty listing", context do
+      platform()
+      github()
+      scanner(["SQL injection in a.rb:3"], %{"ci_workflows" => nil})
+
+      assert Scan.run(%{}, context.env, deps(context)) == :ok
+      assert_received {:registered, %{"ci_workflows" => nil}}
+    end
+
+    test "an absent key is relayed as null (an older sandbox): unknown, not dropped", context do
+      platform()
+      github()
+      scanner(["SQL injection in a.rb:3"])
+
+      assert Scan.run(%{}, context.env, deps(context)) == :ok
+      assert_received {:registered, %{"ci_workflows" => nil}}
+    end
+
+    test "an invalid listing is relayed as null, and registration still succeeds", context do
+      platform()
+      github()
+      scanner(["SQL injection in a.rb:3"], %{"ci_workflows" => [%{"path" => "../x.yml"}]})
+
+      assert Scan.run(%{}, context.env, deps(context)) == :ok
+      assert_received {:registered, %{"ci_workflows" => nil}}
+      assert outputs(context) == "pipeline_run_id=#{@run}\nissues=[7]\n"
+    end
+  end
+
+  describe "ci_workflows/1" do
+    defp wf(name, bytes), do: %{"path" => ".github/workflows/" <> name, "bytes" => bytes}
+
+    test "accepts at most 16 files, 64 KiB each, 512 KiB in all" do
+      at_limit = for i <- 1..8, do: wf("w#{i}.yml", 64 * 1024)
+      assert Scan.ci_workflows(at_limit) == at_limit
+
+      sixteen = for i <- 1..16, do: wf("w#{i}.yaml", 0)
+      assert Scan.ci_workflows(sixteen) == sixteen
+      assert Scan.ci_workflows([]) == []
+    end
+
+    test "a 17th file, a file over 64 KiB, or over 512 KiB in all is null" do
+      assert Scan.ci_workflows(for(i <- 1..17, do: wf("w#{i}.yml", 0))) == nil
+      assert Scan.ci_workflows([wf("ci.yml", 64 * 1024 + 1)]) == nil
+
+      over_total = [wf("a.yml", 1) | for(i <- 1..8, do: wf("w#{i}.yml", 64 * 1024))]
+      assert Scan.ci_workflows(over_total) == nil
+    end
+
+    test "a malformed entry makes the whole listing null, never a shorter listing" do
+      good = wf("ci.yml", 1)
+
+      for bad <- [
+            wf("../ci.yml", 1),
+            wf("nested/ci.yml", 1),
+            wf("ci.json", 1),
+            wf("ü.yml", 1),
+            wf(<<0xFF, ".yml">>, 1),
+            wf("ci.yml\n", 1),
+            wf(String.duplicate("a", 101) <> ".yml", 1),
+            %{"path" => "x/.github/workflows/ci.yml", "bytes" => 1},
+            wf("ci.yml", -1),
+            wf("ci.yml", 1.0),
+            wf("ci.yml", "1"),
+            wf("ci.yml", nil),
+            Map.put(wf("ci.yml", 1), "sha", "x"),
+            %{"path" => ".github/workflows/ci.yml"},
+            %{path: ".github/workflows/ci.yml", bytes: 1},
+            [".github/workflows/ci.yml", 1],
+            ".github/workflows/ci.yml",
+            nil
+          ] do
+        assert Scan.ci_workflows([good, bad]) == nil, inspect(bad)
+      end
+    end
+
+    test "a duplicated path is null: the count and total would be wrong" do
+      assert Scan.ci_workflows([wf("ci.yml", 1), wf("ci.yml", 1)]) == nil
+    end
+
+    test "anything but a list is null" do
+      for v <- [nil, %{}, "[]", 0, true, %{"path" => ".github/workflows/ci.yml", "bytes" => 1}] do
+        assert Scan.ci_workflows(v) == nil
+      end
+    end
+
+    property "never raises, and answers null or its input" do
+      check all(v <- term(), max_runs: 500) do
+        assert Scan.ci_workflows(v) in [nil, v]
+      end
+    end
+
+    property "valid listings pass unchanged; one malformed entry anywhere makes it null" do
+      name =
+        string(Enum.concat([?a..?z, ?A..?Z, ?0..?9, [?., ?_, ?\s, ?-]]),
+          min_length: 1,
+          max_length: 20
+        )
+
+      entry =
+        gen(all(n <- name, ext <- member_of([".yml", ".yaml"]), b <- integer(0..4096)),
+          do: wf(n <> ext, b)
+        )
+
+      bad =
+        one_of([
+          map(term(), &%{"path" => ".github/workflows/ci.yml", "bytes" => &1})
+          |> filter(&(not is_integer(&1["bytes"]) or &1["bytes"] < 0)),
+          map(string(:printable, min_length: 1), &wf("../" <> &1 <> ".yml", 1)),
+          map(binary(min_length: 1), &wf(&1, 1)) |> filter(&(not (&1["path"] =~ ~r/\.ya?ml\z/))),
+          map(term(), &Map.put(wf("ci.yml", 1), "extra", &1)),
+          term() |> filter(&(not is_map(&1)))
+        ])
+
+      check all(
+              entries <- uniq_list_of(entry, uniq_fun: & &1["path"], max_length: 15),
+              b <- bad,
+              at <- integer(0..length(entries))
+            ) do
+        assert Scan.ci_workflows(entries) == entries
+        assert Scan.ci_workflows(List.insert_at(entries, at, b)) == nil
+      end
     end
   end
 end
