@@ -532,6 +532,51 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
       assert posted_body("verification")["error"] == "sandbox_died_red"
     end
 
+    test "a sidecar death after the report exec is a death, never the read report", context do
+      sandbox(context, [
+        {fn {"docker", ["inspect", "-f", @sidecar_format, id], _} -> id == sidecar_id("red") end,
+         fn _call ->
+           if Enum.any?(FakeExec.calls(), &(runs?(&1, "cat") and in_test?(&1, "red"))),
+             do: ok("false 137 0\n"),
+             else: ok("true 0 0\n")
+         end}
+      ])
+
+      assert run_verify(context, plan_v3()) == {:error, {:sidecar, :died}}
+      assert posted_body("verification")["error"] == "sandbox_died_red"
+    end
+
+    test "with no report exec, a death after the test exec is still a death", context do
+      plan = Map.put(plan_v3(), "report", %{"format" => "exunit_trace", "argv" => nil})
+
+      sandbox(context, [
+        {fn {"docker", ["inspect", "-f", @test_format, id], _} -> id == test_id("red") end,
+         fn _call ->
+           if after_exec?(:test_exec, "red"),
+             do: ok("false true 137\n"),
+             else: ok("true false 0\n")
+         end}
+      ])
+
+      assert run_verify(context, plan) == {:error, {:test, :oom_killed}}
+      assert posted_body("verification")["error"] == "sandbox_died_red"
+    end
+
+    test "a test_prepare step killed by TEST's OOM is a death, never prepare_failed", context do
+      sandbox(context, [
+        {&(runs?(&1, "rm") and in_test?(&1, "red")), ok("Killed", 137)},
+        {fn {"docker", ["inspect", "-f", @test_format, id], _} -> id == test_id("red") end,
+         fn _call ->
+           if after_exec?(:test_prepare, "red"),
+             do: ok("true true 0\n"),
+             else: ok("true false 0\n")
+         end}
+      ])
+
+      assert run_verify(context, plan_v3()) == {:error, {:test, :oom_killed}}
+      assert posted_body("verification")["error"] == "sandbox_died_red"
+    end
+
     test "a sidecar death after a test_prepare step on GREEN posts sandbox_died_green", context do
       assert sidecar_dies_after(context, :test_prepare, "green") == {:error, {:sidecar, :died}}
       assert posted_body("verification")["error"] == "sandbox_died_green"
