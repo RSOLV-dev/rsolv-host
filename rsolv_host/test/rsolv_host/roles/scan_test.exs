@@ -257,7 +257,8 @@ defmodule RsolvHost.Roles.ScanTest do
     end
 
     test "a malformed entry makes the whole listing null, never a shorter listing" do
-      good = wf("ci.yml", 1)
+      # A distinct path, so the uniqueness check can never mask the guard under test.
+      good = wf("good.yml", 1)
 
       for bad <- [
             wf("../ci.yml", 1),
