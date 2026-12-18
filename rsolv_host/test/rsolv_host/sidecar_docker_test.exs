@@ -70,7 +70,7 @@ defmodule RsolvHost.SidecarDockerTest do
       run = RsolvHost.VerifyDocker.unique_run()
       before = volumes()
 
-      assert Sidecar.pull(e, arch, RsolvHost.Exec) == :ok
+      assert Sidecar.pull(svc, e, arch, RsolvHost.Exec) == :ok
 
       test_name = "rsolv-t8-#{run}-test"
       sidecar_name = test_name <> "-svc-postgres"

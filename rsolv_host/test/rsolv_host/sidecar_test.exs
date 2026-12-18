@@ -159,7 +159,7 @@ defmodule RsolvHost.SidecarTest do
            }
   end
 
-  describe "pull/3 (§4.1)" do
+  describe "pull/5 (§4.1)" do
     @inspect_format "{{.Architecture}} {{json .RepoDigests}}"
 
     defp pull(e, answers) do
@@ -171,7 +171,7 @@ defmodule RsolvHost.SidecarTest do
          Map.get(answers, :inspect, ok("amd64 [\"#{ref}\"]\n"))}
       ])
 
-      Sidecar.pull(e, "amd64", FakeExec)
+      Sidecar.pull(@svc, e, "amd64", FakeExec)
     end
 
     test "pulls by digest for the platform, then requires that arch and that digest", %{entry: e} do
@@ -235,7 +235,10 @@ defmodule RsolvHost.SidecarTest do
 
     test "an entry with no digest for the arch is refused before any docker call", %{entry: e} do
       FakeExec.script([])
-      assert Sidecar.pull(%{e | digests: %{}}, "amd64", FakeExec) == {:error, {:sidecar, :image}}
+
+      assert Sidecar.pull(@svc, %{e | digests: %{}}, "amd64", FakeExec) ==
+               {:error, {:sidecar, :image}}
+
       assert FakeExec.calls() == []
     end
 
@@ -656,9 +659,21 @@ defmodule RsolvHost.SidecarTest do
       assert FakeExec.calls() == []
     end
 
-    test "pull/3 refuses an off-table digest before any docker call", %{entry: e} do
+    test "pull refuses another kind or major's entry, even when the test build allows unpinned entries",
+         %{entry: e} do
       FakeExec.script([])
-      assert Sidecar.pull(off_table(e), "amd64", FakeExec) == {:error, {:sidecar, :image}}
+
+      for svc <- [%{@svc | major: 16}, %{@svc | kind: "mysql"}] do
+        assert Sidecar.pull(svc, e, "amd64", FakeExec, allow_unpinned: true) ==
+                 {:error, {:sidecar, :image}}
+      end
+
+      assert FakeExec.calls() == []
+    end
+
+    test "pull refuses an off-table digest before any docker call", %{entry: e} do
+      FakeExec.script([])
+      assert Sidecar.pull(@svc, off_table(e), "amd64", FakeExec) == {:error, {:sidecar, :image}}
       assert FakeExec.calls() == []
     end
 
@@ -678,7 +693,7 @@ defmodule RsolvHost.SidecarTest do
         {fn {"docker", ["image", "inspect" | _], _} -> true end, ok("amd64 [\"#{ref}\"]\n")}
       ])
 
-      assert Sidecar.pull(e, "amd64", FakeExec, allow_unpinned: true) == :ok
+      assert Sidecar.pull(@svc, e, "amd64", FakeExec, allow_unpinned: true) == :ok
     end
   end
 

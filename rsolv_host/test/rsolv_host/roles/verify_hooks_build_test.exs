@@ -141,7 +141,8 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
   test "a prod build of Sidecar ignores allow_unpinned: an off-table entry is refused before any docker call" do
     compile_as(sidecar_source(), RsolvHost.Sidecar, SidecarProdProbe, :prod)
     compile_as(sidecar_source(), RsolvHost.Sidecar, SidecarTestProbe, :test)
-    args = fn entry -> [entry, "amd64", FakeExec, [allow_unpinned: true]] end
+    svc = %{kind: "postgres", major: 17, user: "postgres", db: nil, port: 5432, aliases: []}
+    args = fn entry -> [svc, entry, "amd64", FakeExec, [allow_unpinned: true]] end
     {:ok, entry} = RsolvCore.Sidecars.fetch("postgres", 17)
     off_table = %{entry | digests: %{"amd64" => "sha256:" <> String.duplicate("0", 64)}}
 

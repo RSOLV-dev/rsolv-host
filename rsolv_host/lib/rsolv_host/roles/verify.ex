@@ -142,7 +142,7 @@ defmodule RsolvHost.Roles.Verify do
   # receive, and 3 waits of at most 60 s: 13) and the base-facts read (5)
   # take at most 70; on a sidecar plan, the host check (two docker calls of
   # at most 30 s: 1) and the image pull (15) and its inspect (1, both
-  # `Sidecar.pull/3`) make it 87, before the sandboxes' deadline at 95 (`@reserve_ms` before
+  # `Sidecar.pull/5`) make it 87, before the sandboxes' deadline at 95 (`@reserve_ms` before
   # the budget). RED gets half of what's left when it starts and
   # GREEN the rest. Within a side every stage's own limit is clamped to the
   # side's deadline: BUILD's copy of the checkout (10), its setup and image
@@ -176,13 +176,13 @@ defmodule RsolvHost.Roles.Verify do
   `RsolvHost.Sandbox.start/1`), `:budget_ms`, the role's deadline: every
   platform request, retries and their waits included, ends by it
   (`RsolvHost.Http.deadline/3`), or the role ends `session_timeout`; and, for
-  tests, `:disk_poll_ms`, `:disk_allowance_bytes`, `:meminfo` (passed to
-  `RsolvHost.SidecarHost.check/3`) and `:observe`, called with a side's
-  directories once its BUILD is copied for TEST and before the BUILD's are
-  removed.
+  tests, `:disk_poll_ms`, `:disk_allowance_bytes` and `:meminfo` (passed to
+  `RsolvHost.SidecarHost.check/3`).
 
   For tests, and ignored outside a test build (none of their code is
-  compiled into a release), the hostile suite's hooks (RFC-151 T10b):
+  compiled into a release), the hooks: `:observe`, called with a side's
+  directories once its BUILD is copied for TEST and before the BUILD's are
+  removed; and the hostile suite's (RFC-151 T10b):
   `:sidecar_entry`, `fn kind, major -> {:ok, entry} | :error end`, resolves
   each service's entry in place of the pin table (`RsolvHost.Sidecar` still
   requires the entry's kind and major to be the service's); `:before_test`,
@@ -351,7 +351,7 @@ defmodule RsolvHost.Roles.Verify do
 
   defp pull(ctx, services, arch, exec) do
     Enum.reduce_while(services, :ok, fn svc, :ok ->
-      case Sidecar.pull(entry(ctx, svc), arch, exec, Map.to_list(unpinned(ctx))) do
+      case Sidecar.pull(svc, entry(ctx, svc), arch, exec, Map.to_list(unpinned(ctx))) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -369,6 +369,10 @@ defmodule RsolvHost.Roles.Verify do
       with {:ok, entry} <- fetch.(kind, major), do: entry
     end
 
+    # With the hook set, every service's entry is the hook's (it replaces the
+    # pin table outright), so lifting the pin check for all of them lifts it
+    # only for entries the hook supplied; a pinned one passes it anyway.
+    # `Sidecar` still requires each entry's kind and major to be its service's.
     defp unpinned(ctx),
       do: if(Keyword.has_key?(ctx.deps, :sidecar_entry), do: %{allow_unpinned: true}, else: %{})
 
@@ -382,6 +386,8 @@ defmodule RsolvHost.Roles.Verify do
           :after_test_exec,
           %{side: ctx.test_side, step: step, check: check} |> Map.merge(ids(sbx))
         )
+
+    defp observe_hook(ctx, dirs), do: hook(ctx, :observe, dirs)
 
     defp ids(sbx), do: %{test_id: sbx.ids.sandbox, sidecar_ids: Sandbox.sidecar_ids(sbx)}
 
@@ -397,6 +403,7 @@ defmodule RsolvHost.Roles.Verify do
     end
 
     defp unpinned(_ctx), do: %{}
+    defp observe_hook(_ctx, _dirs), do: :ok
     defp before_test_hook(_ctx, _sbx, _side), do: :ok
     defp after_test_exec_hook(_ctx, _sbx, _step, _check), do: :ok
   end
@@ -505,7 +512,7 @@ defmodule RsolvHost.Roles.Verify do
     result =
       with :ok <- copy(dirs.build, dirs.test, deadline, sanitize: false),
            :ok <- copy(dirs.build_home, dirs.test_home, deadline, sanitize: false) do
-        if observe = ctx.deps[:observe], do: observe.(Map.put(dirs, :side, side))
+        observe_hook(ctx, Map.put(dirs, :side, side))
         {:ok, evidence}
       end
 
