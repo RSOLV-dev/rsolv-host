@@ -175,9 +175,11 @@ defmodule RsolvHost.Roles.Verify do
   Runs the role. `deps`: `:io`, `:probe` and `:stat` (passed to
   `RsolvHost.Sandbox.start/1`), `:budget_ms`, the role's deadline: every
   platform request, retries and their waits included, ends by it
-  (`RsolvHost.Http.deadline/3`), or the role ends `session_timeout`; and, for
-  tests, `:disk_poll_ms`, `:disk_allowance_bytes` and `:meminfo` (passed to
-  `RsolvHost.SidecarHost.check/3`).
+  (`RsolvHost.Http.deadline/3`), or the role ends `session_timeout`;
+  `:disk_poll_ms` and `:disk_allowance_bytes`, the disk watchdog's interval
+  and allowance; and `:meminfo` (passed to `RsolvHost.SidecarHost.check/3`).
+  These are general: a release honours them, though the CLI passes no
+  `deps`, so it runs on the defaults.
 
   For tests, and ignored outside a test build (none of their code is
   compiled into a release), the hooks: `:observe`, called with a side's
@@ -195,26 +197,25 @@ defmodule RsolvHost.Roles.Verify do
   """
   @spec run(map(), map(), keyword()) :: Outcome.result()
   def run(%{issue: issue}, env, deps \\ []) do
-    io = Keyword.get(deps, :io, :stdio)
+    base = %{issue: issue, env: env, deps: known_deps(deps)}
+    io = dep(base, :io, :stdio)
 
     with {:ok, labels} <- Sandbox.labels(env, issue),
          {:ok, workspace} <- env_value(env, "GITHUB_WORKSPACE", ~r/\A\//),
          {:ok, root} <- copies_root(env, workspace),
-         deadline = now() + Keyword.get(deps, :budget_ms, @budget_ms),
+         deadline = now() + dep(base, :budget_ms, @budget_ms),
          {:ok, keeper} <- TokenKeeper.start(role: :verify, issue: issue, env: env, io: io) do
-      ctx = %{
-        issue: issue,
-        env: env,
-        io: io,
-        deps: deps,
-        keeper: keeper,
-        workspace: workspace,
-        root: root,
-        deadline: deadline,
-        stages: deadline - @reserve_ms,
-        labels: labels,
-        names: "rsolv-#{labels["rsolv.run"]}-#{labels["rsolv.attempt"]}-#{issue}-verify"
-      }
+      ctx =
+        Map.merge(base, %{
+          io: io,
+          keeper: keeper,
+          workspace: workspace,
+          root: root,
+          deadline: deadline,
+          stages: deadline - @reserve_ms,
+          labels: labels,
+          names: "rsolv-#{labels["rsolv.run"]}-#{labels["rsolv.attempt"]}-#{issue}-verify"
+        })
 
       try do
         verify(ctx)
@@ -340,7 +341,7 @@ defmodule RsolvHost.Roles.Verify do
   defp sidecar_images(ctx, plan) do
     exec = RsolvHost.exec()
 
-    with {:ok, arch} <- SidecarHost.check(ctx.env, exec, Keyword.take(ctx.deps, [:meminfo])),
+    with {:ok, arch} <- SidecarHost.check(ctx.env, exec, given(meminfo: dep(ctx, :meminfo, nil))),
          :ok <- pull(ctx, plan.services, arch, exec) do
       {:ok, Map.put(ctx, :arch, arch)}
     else
@@ -358,14 +359,23 @@ defmodule RsolvHost.Roles.Verify do
     end)
   end
 
+  # The one reader of the role's `deps` (`VerifyHooksBuildTest` holds every
+  # other function to it, with a literal key).
+  defp dep(ctx, key, default), do: Keyword.get(ctx.deps, key, default)
+
+  # The ones set, for a callee that defaults what isn't passed.
+  defp given(opts), do: Enum.reject(opts, fn {_key, value} -> is_nil(value) end)
+
   # The pin table's entry; `VerifyPlan.decode/1` admitted only pinned services,
   # and `Sidecar` refuses anything else (`:error` included) as `{:sidecar, :image}`.
   # A test build's `:sidecar_entry` may replace it (and only then lifts
   # `Sidecar`'s pin check, never its kind and major match); its other hooks
   # run in the live side. A release compiles none of it.
   if Mix.env() == :test do
+    defp known_deps(given), do: given
+
     defp entry(ctx, %{kind: kind, major: major}) do
-      fetch = Keyword.get(ctx.deps, :sidecar_entry, &Sidecars.fetch/2)
+      fetch = dep(ctx, :sidecar_entry, &Sidecars.fetch/2)
       with {:ok, entry} <- fetch.(kind, major), do: entry
     end
 
@@ -374,7 +384,7 @@ defmodule RsolvHost.Roles.Verify do
     # only for entries the hook supplied; a pinned one passes it anyway.
     # `Sidecar` still requires each entry's kind and major to be its service's.
     defp unpinned(ctx),
-      do: if(Keyword.has_key?(ctx.deps, :sidecar_entry), do: %{allow_unpinned: true}, else: %{})
+      do: if(dep(ctx, :sidecar_entry, nil), do: %{allow_unpinned: true}, else: %{})
 
     defp before_test_hook(ctx, sbx, side),
       do: hook(ctx, :before_test, %{side: side} |> Map.merge(ids(sbx)))
@@ -392,12 +402,25 @@ defmodule RsolvHost.Roles.Verify do
     defp ids(sbx), do: %{test_id: sbx.ids.sandbox, sidecar_ids: Sandbox.sidecar_ids(sbx)}
 
     defp hook(ctx, name, arg) do
-      case Keyword.get(ctx.deps, name) do
+      case dep(ctx, name, nil) do
         nil -> :ok
         fun -> fun.(arg)
       end
     end
   else
+    # A release keeps only the general deps, so no hook's key reaches its context.
+    defp known_deps(given),
+      do:
+        Keyword.take(given, [
+          :io,
+          :probe,
+          :stat,
+          :budget_ms,
+          :disk_poll_ms,
+          :disk_allowance_bytes,
+          :meminfo
+        ])
+
     defp entry(_ctx, %{kind: kind, major: major}) do
       with {:ok, entry} <- Sidecars.fetch(kind, major), do: entry
     end
@@ -630,7 +653,7 @@ defmodule RsolvHost.Roles.Verify do
     [name: name, network: name <> "-net", copy_dir: copy, home_dir: home]
     |> Keyword.merge(runner_temp: ctx.env["RUNNER_TEMP"], labels: ctx.labels)
     |> Keyword.merge(created: ctx.created, deadline: deadline, confirm: true)
-    |> Keyword.merge(Keyword.take(ctx.deps, [:probe, :stat]))
+    |> Keyword.merge(given(probe: dep(ctx, :probe, nil), stat: dep(ctx, :stat, nil)))
     |> Keyword.merge(opts)
     |> Sandbox.start()
   end
@@ -736,8 +759,8 @@ defmodule RsolvHost.Roles.Verify do
   # The phase may grow its copy and HOME (du), and their filesystem's used
   # bytes and inodes (df), by the allowances, from `used` when it started.
   defp watched({:ok, used}, ctx, sbx, fun) do
-    poll_ms = Keyword.get(ctx.deps, :disk_poll_ms, @disk_poll_ms)
-    allowance = Keyword.get(ctx.deps, :disk_allowance_bytes, @disk_allowance_bytes)
+    poll_ms = dep(ctx, :disk_poll_ms, @disk_poll_ms)
+    allowance = dep(ctx, :disk_allowance_bytes, @disk_allowance_bytes)
 
     limits = %{
       du: used.du + allowance,
