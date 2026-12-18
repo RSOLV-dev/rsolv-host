@@ -34,6 +34,9 @@ defmodule RsolvHost.Sidecar do
   @container_id ~r/\A[0-9a-f]{64}\z/
   @image_id ~r/\Asha256:[0-9a-f]{64}\z/
   @digest ~r/\Asha256:[0-9a-f]{64}\z/
+  # Only a test build may run an entry that isn't the pin table's (T10b's
+  # `:sidecar_entry`, cases H8c and H13); a release ignores `allow_unpinned`.
+  @hooks Mix.env() == :test
   @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
   @sidecar_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"
   @namespaces_format "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}"
@@ -110,15 +113,29 @@ defmodule RsolvHost.Sidecar do
   Pulls `entry`'s image for `arch` by digest, then requires `docker image
   inspect` to report exactly that architecture and that `image@digest` among
   its repo digests (§4.1). Called before RED's BUILD, so the pull's disk lands
-  before any disk baseline (§2.3).
+  before any disk baseline (§2.3). `entry` must be exactly the pin table's,
+  or it is `{:sidecar, :image}` before any docker call (`opts`'
+  `allow_unpinned: true` lifts that in a test build only).
   """
-  @spec pull(map(), term(), module()) :: :ok | {:error, {:sidecar, :pull | :image}}
-  def pull(entry, arch, exec) do
-    case image_ref(entry, arch) do
-      {:ok, ref} -> pull_ref(ref, arch, exec)
-      :error -> {:error, {:sidecar, :image}}
+  @spec pull(map(), term(), module(), keyword()) :: :ok | {:error, {:sidecar, :pull | :image}}
+  def pull(entry, arch, exec, opts \\ []) do
+    with true <- pinned?(entry, opts[:allow_unpinned]),
+         {:ok, ref} <- image_ref(entry, arch) do
+      pull_ref(ref, arch, exec)
+    else
+      _refused -> {:error, {:sidecar, :image}}
     end
   end
+
+  # The guard sits here, at the sink, whatever the caller resolved.
+  defp pinned?(%{kind: kind, major: major} = entry, allow_unpinned) do
+    (@hooks and allow_unpinned == true) or RsolvCore.Sidecars.fetch(kind, major) == {:ok, entry}
+  end
+
+  defp pinned?(_entry, _allow_unpinned), do: false
+
+  defp serves?(%{kind: kind, major: major}, %{kind: kind, major: major}), do: true
+  defp serves?(_entry, _svc), do: false
 
   defp pull_ref(ref, arch, exec) do
     case exec.run("docker", ["pull", "--platform", "linux/" <> arch, ref], timeout_ms: @pull_ms) do
@@ -152,17 +169,22 @@ defmodule RsolvHost.Sidecar do
   A failure after `docker create` is `{:error, reason, id}`: it removes
   nothing itself, so the caller records `id` and `Sandbox.stop_confirmed/3`
   removes it **and confirms it gone** (B7). A failed create is
-  `{:error, {:sidecar, :create}}`, and an entry with no valid image for the
-  arch is `{:error, {:sidecar, :image}}`, refused before any docker call.
+  `{:error, {:sidecar, :create}}`. An entry that isn't exactly the pin
+  table's (unless a test build's `ctx.allow_unpinned` is true), whose kind or
+  major isn't `svc`'s, or with no valid image for the arch, is `{:error,
+  {:sidecar, :image}}`, refused before any docker call.
   """
   @spec start(service(), map()) ::
           {:ok, String.t(), %{String.t() => term()}}
           | {:error, {:sidecar, atom()} | {:sandbox, :inspect}, String.t()}
           | {:error, {:sidecar, :create | :image}}
   def start(svc, ctx) do
-    case image_ref(ctx.entry, ctx.arch) do
-      {:ok, _ref} -> with {:ok, id} <- create(svc, ctx), do: started(svc, id, ctx)
-      :error -> {:error, {:sidecar, :image}}
+    with true <- serves?(ctx.entry, svc),
+         true <- pinned?(ctx.entry, Map.get(ctx, :allow_unpinned)),
+         {:ok, _ref} <- image_ref(ctx.entry, ctx.arch) do
+      with {:ok, id} <- create(svc, ctx), do: started(svc, id, ctx)
+    else
+      _refused -> {:error, {:sidecar, :image}}
     end
   end
 
