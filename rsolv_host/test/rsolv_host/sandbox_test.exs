@@ -1122,8 +1122,9 @@ defmodule RsolvHost.SandboxTest do
 
       assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
 
-      assert Enum.take(docker_args(), -3) == [
-               ["rm", "-f", "-v", "S", test_id()],
+      assert Enum.take(docker_args(), -4) == [
+               ["rm", "-f", "-v", "S"],
+               ["rm", "-f", "-v", test_id()],
                ["inspect", "--type", "container", "--format", "{{.Id}}", "S"],
                ["inspect", "--type", "container", "--format", "{{.Id}}", test_id()]
              ]
@@ -1173,13 +1174,18 @@ defmodule RsolvHost.SandboxTest do
               script_verdicts(verdict)
               sbx = with_sidecars(sub, ids)
               result = Sandbox.stop_confirmed(sbx, :stdio, nil)
-              {result, Enum.find(docker_args(), &match?(["rm" | _], &1))}
+              {result, Enum.filter(docker_args(), &match?(["rm" | _], &1))}
             end)
           )
 
         assert result == expected
         assert File.dir?(home(sub)) == (expected == :error)
-        assert rm == ["rm", "-f" | if(ids == [], do: [], else: ["-v"])] ++ ids ++ [test_id()]
+
+        assert rm ==
+                 if(ids == [],
+                   do: [["rm", "-f", test_id()]],
+                   else: [["rm", "-f", "-v" | ids], ["rm", "-f", "-v", test_id()]]
+                 )
       end
     end
 
@@ -1203,7 +1209,45 @@ defmodule RsolvHost.SandboxTest do
       sbx = with_sidecars(dir, ["S1", "S2"])
 
       assert Sandbox.stop(sbx) == :ok
-      assert List.last(docker_args()) == ["rm", "-f", "-v", "S1", "S2", test_id()]
+
+      assert Enum.take(docker_args(), -2) == [
+               ["rm", "-f", "-v", "S1", "S2"],
+               ["rm", "-f", "-v", test_id()]
+             ]
+    end
+
+    # Docker's CLI removes its arguments in parallel: one container named twice
+    # in one rm (by ID and by name, or twice by ID) fails with "removal ... is
+    # already in progress" (measured on 29.10.1).
+    test "never names one container twice in one rm (review #30)", %{tmp_dir: dir} do
+      name = "rsolv-41-7-work-svc-postgres"
+
+      FakeExec.script([
+        {fn {"docker", ["rm" | args], _} ->
+           Enum.uniq(args) != args or ("S" in args and name in args)
+         end,
+         {:ok,
+          %{
+            status: 1,
+            output: "Error response from daemon: removal of container S is already in progress\n"
+          }}},
+        gone()
+      ])
+
+      {:ok, sbx} =
+        Sandbox.start(start_opts(dir, egress: :none, read_only: true, services: [@svc]))
+
+      sbx = %{sbx | sidecar_ids: ["S", "S"]}
+
+      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
+      assert Sandbox.stop(sbx) == :ok
+
+      assert for(["rm" | _] = rm <- docker_args(), do: rm) ==
+               List.duplicate(
+                 [["rm", "-f", "-v", "S"], ["rm", "-f", "-v", name, test_id()]],
+                 2
+               )
+               |> Enum.concat()
     end
 
     test "without sidecars, teardown keeps host 0.2.2's rm", %{tmp_dir: dir} do
