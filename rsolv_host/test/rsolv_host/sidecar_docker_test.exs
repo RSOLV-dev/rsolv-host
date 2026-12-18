@@ -72,16 +72,15 @@ defmodule RsolvHost.SidecarDockerTest do
 
       assert Sidecar.pull(e, arch, RsolvHost.Exec) == :ok
 
-      test_id = start_test("rsolv-t8-#{run}-test", ref, e.volumes)
-      assert {"[]\n", 0} = docker(["inspect", "--format", "{{json .Mounts}}", test_id])
-      # Unlinked: on_exit runs after the test process, and reads it.
-      {:ok, created} = Agent.start(fn -> [] end)
+      test_name = "rsolv-t8-#{run}-test"
+      sidecar_name = test_name <> "-svc-postgres"
+      # Registered before anything is made: both names are unique to this test,
+      # so a failed run or assertion anywhere below leaves nothing behind.
+      on_exit(fn -> docker(["rm", "-f", "-v", sidecar_name, test_name]) end)
 
-      on_exit(fn ->
-        ids = for {:sidecar, id} <- Agent.get(created, & &1), do: id
-        Agent.stop(created)
-        docker(["rm", "-f", "-v" | ids ++ [test_id]])
-      end)
+      test_id = start_test(test_name, ref, e.volumes)
+      assert {"[]\n", 0} = docker(["inspect", "--format", "{{json .Mounts}}", test_id])
+      {:ok, created} = Agent.start_link(fn -> [] end)
 
       started = System.monotonic_time(:millisecond)
 
@@ -89,7 +88,7 @@ defmodule RsolvHost.SidecarDockerTest do
                Sidecar.start(svc, %{
                  exec: Recording,
                  entry: e,
-                 name: "rsolv-t8-#{run}-test-svc-postgres",
+                 name: sidecar_name,
                  test_id: test_id,
                  labels: %{"rsolv.run" => run},
                  arch: arch,
@@ -99,6 +98,16 @@ defmodule RsolvHost.SidecarDockerTest do
 
       assert System.monotonic_time(:millisecond) - started < 60_000
       assert Agent.get(created, & &1) == [{:sidecar, id}]
+
+      ns = "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
+
+      assert_received {:exec, ["inspect", "--format", ^ns, ^test_id],
+                       {:ok, %{status: 0, output: "|private|none\n"}}}
+
+      sidecar_ns = "|private|container:#{test_id}\n"
+
+      assert_received {:exec, ["inspect", "--format", ^ns, ^id],
+                       {:ok, %{status: 0, output: ^sidecar_ns}}}
 
       assert_received {:exec, ["inspect", "--format", "{{json .Mounts}}", ^id],
                        {:ok, %{status: 0, output: "[]\n"}}}
@@ -141,7 +150,7 @@ defmodule RsolvHost.SidecarDockerTest do
       {_, 0} = docker(["rm", "-f", "-v", id])
 
       sbx = %Sandbox{
-        container: "rsolv-t8-#{run}-test",
+        container: test_name,
         exec: RsolvHost.Exec,
         ids: %{sandbox: test_id}
       }
