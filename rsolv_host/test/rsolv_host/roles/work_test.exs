@@ -587,16 +587,21 @@ defmodule RsolvHost.Roles.WorkTest do
     end
 
     test "a patch ready after the role's deadline isn't uploaded", context do
+      # Everything before the final patch must fit the budget: about 150 ms
+      # idle, up to 1.4 s with every core busy (300 ms failed 30 of 30 runs).
+      # The deadline is set before the patch is asked for, so a patch that
+      # takes the whole budget is ready after it, however slow the machine.
+      budget = 5_000
       platform()
 
       sandbox(
         patch: fn _call ->
-          Process.sleep(400)
+          Process.sleep(budget)
           {:ok, %{status: 0, output: ~s({"patch":"#{Base.encode64(@patch)}"})}}
         end
       )
 
-      result = Work.run(%{issue: 7}, context.env, deps(context, budget_ms: 300))
+      result = Work.run(%{issue: 7}, context.env, deps(context, budget_ms: budget))
 
       assert result == {:error, :session_timeout, :validated}
       refute_received {:uploaded, _, _}
