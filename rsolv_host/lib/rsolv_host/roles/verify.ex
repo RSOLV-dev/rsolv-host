@@ -516,7 +516,19 @@ defmodule RsolvHost.Roles.Verify do
 
   # Each service's sidecar, in TEST's namespace, named as `Sandbox.start/1`
   # recorded it, so its ID (or, with none, its name) reaches teardown.
+  # It runs before `contained/3`'s catch, so it has its own: on a raise,
+  # TEST and every sidecar (by its name, the IDs not yet recorded) are removed.
   defp with_sidecars({:ok, sbx}, ctx, plan, deadline) do
+    sidecars(sbx, ctx, plan, deadline)
+  catch
+    kind, reason ->
+      Sandbox.stop(sbx, ctx.io)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp with_sidecars(not_started, _ctx, _plan, _deadline), do: not_started
+
+  defp sidecars(sbx, ctx, plan, deadline) do
     Enum.reduce_while(plan.services, {:ok, sbx, %{env: %{}, evidence: []}}, fn svc,
                                                                                {:ok, sbx, acc} ->
       case sidecar(ctx, sbx, svc, deadline) do
@@ -529,8 +541,6 @@ defmodule RsolvHost.Roles.Verify do
       end
     end)
   end
-
-  defp with_sidecars(not_started, _ctx, _plan, _deadline), do: not_started
 
   defp sidecar(ctx, sbx, svc, deadline) do
     name = Sandbox.sidecar_name(sbx, svc)
