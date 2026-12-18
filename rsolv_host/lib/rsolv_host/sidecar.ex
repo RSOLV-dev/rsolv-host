@@ -39,7 +39,7 @@ defmodule RsolvHost.Sidecar do
   @hooks Mix.env() == :test
   @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
   @sidecar_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"
-  @namespaces_format "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}"
+  @namespaces_format "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
 
   @typedoc "One plan service (`RsolvCore.VerifyPlan`'s `services` entry)."
   @type service :: %{
@@ -168,8 +168,13 @@ defmodule RsolvHost.Sidecar do
 
   A failure after `docker create` is `{:error, reason, id}`: it removes
   nothing itself, so the caller records `id` and `Sandbox.stop_confirmed/3`
-  removes it **and confirms it gone** (B7). A failed create is
-  `{:error, {:sidecar, :create}}`. An entry that isn't exactly the pin
+  removes it **and confirms it gone** (B7). A `docker create` that fails,
+  times out or prints no ID may still have made a container, so the sidecar's
+  (unique) name is told to the registry and looked up: an ID found is
+  `{:error, {:sidecar, :create}, id}`, Docker's "no such container" is
+  `{:error, {:sidecar, :create}}`, and any other answer is `{:error,
+  {:sidecar, :create}, name}`, for the caller's teardown to confirm by name.
+  An entry that isn't exactly the pin
   table's (unless a test build's `ctx.allow_unpinned` is true), whose kind or
   major isn't `svc`'s, or with no valid image for the arch, is `{:error,
   {:sidecar, :image}}`, refused before any docker call.
@@ -192,7 +197,7 @@ defmodule RsolvHost.Sidecar do
     result =
       with :ok <- no_mounts(id, ctx),
            :ok <- call(ctx, ["start", id], :create),
-           :ok <- namespaces([ctx.test_id, id], ctx),
+           :ok <- namespaces(id, ctx),
            :ok <- ready(svc, id, ctx),
            {:ok, evidence} <- evidence(svc, id, ctx),
            do: {:ok, id, evidence}
@@ -207,12 +212,46 @@ defmodule RsolvHost.Sidecar do
            ctx.exec.run("docker", create_args(svc, ctx), timeout_ms: @call_ms),
          [id | _] <- out |> String.split("\n", trim: true) |> Enum.reverse(),
          true <- id =~ @container_id do
-      if ctx.created, do: Agent.update(ctx.created, &[{:sidecar, id} | &1])
+      register(ctx, id)
       {:ok, id}
     else
-      _failed -> {:error, {:sidecar, :create}}
+      _failed -> recover(ctx)
     end
   end
+
+  defp register(ctx, id_or_name),
+    do: if(ctx.created, do: Agent.update(ctx.created, &[{:sidecar, id_or_name} | &1]))
+
+  # The name is unique to the run, attempt, issue and side, so whatever answers
+  # to it is this create's.
+  defp recover(%{name: name} = ctx) do
+    register(ctx, name)
+    args = ["inspect", "--type", "container", "--format", "{{.Id}}", name]
+
+    case ctx.exec.run("docker", args, timeout_ms: @call_ms) do
+      {:ok, %{status: 0, output: out}} -> found(line(out), name)
+      {:ok, %{status: status, output: out}} when status != 0 -> missing(line(out), name)
+      _unanswered -> {:error, {:sidecar, :create}, name}
+    end
+  end
+
+  defp found({:ok, id}, name),
+    do:
+      if(id =~ @container_id,
+        do: {:error, {:sidecar, :create}, id},
+        else: {:error, {:sidecar, :create}, name}
+      )
+
+  defp found(:error, name), do: {:error, {:sidecar, :create}, name}
+
+  defp missing({:ok, answer}, name) do
+    if answer =~
+         ~r/\A(?:Error response from daemon|Error|error): No such (?:container|object): #{Regex.escape(name)}\z/,
+       do: {:error, {:sidecar, :create}},
+       else: {:error, {:sidecar, :create}, name}
+  end
+
+  defp missing(:error, name), do: {:error, {:sidecar, :create}, name}
 
   # Docker makes an anonymous volume, surviving rm -f, for any VOLUME path
   # without a tmpfs on exactly that path (§2.2). Checked before start.
@@ -228,16 +267,19 @@ defmodule RsolvHost.Sidecar do
     end
   end
 
-  # Only the network is shared: no PID namespace join, private IPC (§2.2).
-  defp namespaces(ids, ctx) do
-    if Enum.all?(ids, &private?(&1, ctx)), do: :ok, else: {:error, {:sidecar, :namespaces}}
+  # Only the network is shared, and it is TEST's: TEST has none of its own and
+  # the sidecar joins exactly TEST's; no PID namespace join, private IPC (§2.2).
+  defp namespaces(id, ctx) do
+    if private?(ctx.test_id, "none", ctx) and private?(id, "container:" <> ctx.test_id, ctx),
+      do: :ok,
+      else: {:error, {:sidecar, :namespaces}}
   end
 
-  defp private?(id, ctx) do
+  defp private?(id, network, ctx) do
     case ctx.exec.run("docker", ["inspect", "--format", @namespaces_format, id],
            timeout_ms: @call_ms
          ) do
-      {:ok, %{status: 0, output: out}} -> line(out) == {:ok, "|private"}
+      {:ok, %{status: 0, output: out}} -> line(out) == {:ok, "|private|" <> network}
       _unanswered -> false
     end
   end
