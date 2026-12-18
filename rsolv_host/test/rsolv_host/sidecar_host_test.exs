@@ -210,7 +210,15 @@ defmodule RsolvHost.SidecarHostTest do
            {:error, {:sidecar_host_unsupported, "seccomp:/etc/docker/sc.json"}}},
           {["name=apparmor,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}},
           {["xname=seccomp,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}},
-          {["name=seccompx,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}}
+          {["name=seccompx,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}},
+          {["name=seccomp,profile=unconfined,profile=builtin"],
+           {:error, {:sidecar_host_unsupported, "engine:unreadable"}}},
+          {["name=seccomp,profile=builtin,profile=builtin"],
+           {:error, {:sidecar_host_unsupported, "engine:unreadable"}}},
+          {["name=apparmor,name=seccomp,profile=builtin"],
+           {:error, {:sidecar_host_unsupported, "engine:unreadable"}}},
+          {["name=seccomp,profile=builtin", "name=apparmor,profile=a,profile=b"],
+           {:error, {:sidecar_host_unsupported, "engine:unreadable"}}}
         ] do
       @options options
       @result result
