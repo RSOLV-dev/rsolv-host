@@ -1,6 +1,6 @@
 defmodule RsolvHost.SidecarHostTest do
   use ExUnit.Case, async: true
-  alias RsolvHost.SidecarHost
+  alias RsolvHost.{FakeExec, SidecarHost}
 
   describe "runc_admitted?/1 (RFC-151 §2.5 table)" do
     @table [
@@ -122,6 +122,113 @@ defmodule RsolvHost.SidecarHostTest do
 
       assert SidecarHost.verdict(%{@ok | runc: "1.2.7", mem_total_mib: 1}) ==
                {:error, {:sidecar_host_unsupported, "runc:1.2.7"}}
+    end
+  end
+
+  describe "check/3 reads the facts, then judges them" do
+    @env %{"RUNNER_ENVIRONMENT" => "github-hosted"}
+    # arm64's P0 MemTotal, so the test needn't run on a 7 GB host.
+    @meminfo "MemTotal:        8094720 kB\nMemFree:  1 kB\n"
+
+    # P0's hosted-runner shapes (RFC-151 §2.5 "Measured").
+    defp docker_version(components \\ [%{"Name" => "runc", "Version" => "1.5.3"}]) do
+      JSON.encode!(%{
+        "Client" => %{"Version" => "28.0.4", "Arch" => "arm64"},
+        "Server" => %{
+          "Version" => "28.0.4",
+          "Arch" => "arm64",
+          "Components" =>
+            [
+              %{"Name" => "Engine", "Version" => "28.0.4"},
+              %{"Name" => "containerd", "Version" => "v2.4.2"}
+            ] ++
+              components
+        }
+      })
+    end
+
+    defp docker_info(overrides \\ %{}) do
+      %{
+        "SecurityOptions" => ["name=apparmor", "name=seccomp,profile=builtin", "name=cgroupns"],
+        "CgroupVersion" => "2",
+        "Architecture" => "aarch64"
+      }
+      |> Map.merge(overrides)
+      |> JSON.encode!()
+    end
+
+    defp script(version, info) do
+      FakeExec.script([
+        {fn {"docker", ["version", "--format", "{{json .}}"], _} -> true end, version},
+        {fn {"docker", ["info", "--format", "{{json .}}"], _} -> true end, info}
+      ])
+    end
+
+    defp ok(output), do: {:ok, %{status: 0, output: output}}
+
+    defp check(env \\ @env, meminfo \\ {:ok, @meminfo}),
+      do: SidecarHost.check(env, FakeExec, meminfo: fn -> meminfo end)
+
+    test "admits the measured hosted runner and returns the daemon's architecture" do
+      script(ok(docker_version()), ok(docker_info()))
+      assert check() == {:ok, "arm64"}
+
+      assert [{"docker", ["version" | _], v_opts}, {"docker", ["info" | _], i_opts}] =
+               FakeExec.calls()
+
+      assert v_opts[:timeout_ms] && i_opts[:timeout_ms]
+    end
+
+    test "refuses a runner that isn't GitHub-hosted, from the env it is given" do
+      script(ok(docker_version()), ok(docker_info()))
+      assert check(%{}) == {:error, {:sidecar_host_unsupported, "runner_environment"}}
+    end
+
+    test "refuses an engine that reports no runc component" do
+      script(ok(docker_version([])), ok(docker_info()))
+      assert check() == {:error, {:sidecar_host_unsupported, "runc:"}}
+    end
+
+    test "refuses an engine without seccomp" do
+      script(ok(docker_version()), ok(docker_info(%{"SecurityOptions" => ["name=apparmor"]})))
+      assert check() == {:error, {:sidecar_host_unsupported, "seccomp"}}
+    end
+
+    test "refuses cgroup v1" do
+      script(ok(docker_version()), ok(docker_info(%{"CgroupVersion" => "1"})))
+      assert check() == {:error, {:sidecar_host_unsupported, "cgroup:1"}}
+    end
+
+    test "refuses MemTotal one MiB under the floor" do
+      script(ok(docker_version()), ok(docker_info()))
+
+      assert check(@env, {:ok, "MemTotal: #{7372 * 1024} kB\n"}) ==
+               {:error, {:sidecar_host_unsupported, "memory:7372:7373"}}
+    end
+
+    for {name, version, info, meminfo} <- [
+          {"docker is missing", {:error, :enoent}, {:error, :enoent},
+           {:ok, "MemTotal: 9999999 kB"}},
+          {"the daemon is unreachable", {:ok, %{status: 1, output: "Cannot connect"}},
+           {:ok, %{status: 0, output: "{}"}}, {:ok, "MemTotal: 9999999 kB"}},
+          {"docker info fails", {:ok, %{status: 0, output: "{}"}},
+           {:ok, %{status: 1, output: ""}}, {:ok, "MemTotal: 9999999 kB"}},
+          {"the output isn't JSON", {:ok, %{status: 0, output: "WARNING: x"}},
+           {:ok, %{status: 0, output: "{}"}}, {:ok, "MemTotal: 9999999 kB"}},
+          {"/proc/meminfo is unreadable", {:ok, %{status: 0, output: "{}"}},
+           {:ok, %{status: 0, output: "{}"}}, {:error, :enoent}},
+          {"/proc/meminfo has no MemTotal", {:ok, %{status: 0, output: "{}"}},
+           {:ok, %{status: 0, output: "{}"}}, {:ok, "MemFree: 1 kB"}}
+        ] do
+      @version version
+      @info info
+      @meminfo_answer meminfo
+      test "refuses when #{name}" do
+        script(@version, @info)
+
+        assert check(@env, @meminfo_answer) ==
+                 {:error, {:sidecar_host_unsupported, "engine:unreadable"}}
+      end
     end
   end
 end
