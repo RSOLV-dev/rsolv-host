@@ -136,6 +136,7 @@ defmodule RsolvCore.VerifyPlanV3PropertyTest do
       {8, entry},
       {1, bind(entry, fn s -> map(member_of(@keys), &Map.delete(s, &1)) end)},
       {1, bind(entry, fn s -> map(junk(), &Map.put(s, "extra", &1)) end)},
+      {1, map_of(string(:printable, max_length: 8), junk(), max_length: 8)},
       {1, junk()}
     ])
   end
