@@ -141,8 +141,8 @@ defmodule RsolvHost.Roles.Verify do
   # platform calls (each at most 4 attempts of 30 s connect and 120 s
   # receive, and 3 waits of at most 60 s: 13) and the base-facts read (5)
   # take at most 70; on a sidecar plan, the host check (two docker calls of
-  # at most 30 s: 1) and the image pull and check (15, `Sidecar.pull/3`)
-  # make it 86, before the sandboxes' deadline at 95 (`@reserve_ms` before
+  # at most 30 s: 1) and the image pull (15) and its inspect (1, both
+  # `Sidecar.pull/3`) make it 87, before the sandboxes' deadline at 95 (`@reserve_ms` before
   # the budget). RED gets half of what's left when it starts and
   # GREEN the rest. Within a side every stage's own limit is clamped to the
   # side's deadline: BUILD's copy of the checkout (10), its setup and image
