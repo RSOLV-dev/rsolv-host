@@ -325,6 +325,60 @@ defmodule RsolvHost.SidecarHostTest do
       end
     end
 
+    test "check/3 skips malformed Components entries and still finds runc" do
+      junk = ["runc", 42, nil, true, ["Name"], %{"Name" => "runc"}, %{"Name" => 1}]
+
+      script(
+        ok(docker_version(junk ++ [%{"Name" => "runc", "Version" => "1.5.3"}])),
+        ok(docker_info())
+      )
+
+      assert run_check() == {:ok, "arm64"}
+    end
+
+    for components <- ["runc", 42, true, %{"runc" => "1.5.3"}] do
+      @components components
+      test "check/3 refuses Components #{inspect(components)} as runc:" do
+        FakeExec.script([
+          {fn {"docker", ["version" | _], _} -> true end,
+           ok(
+             JSON.encode!(%{
+               "Server" => %{
+                 "Version" => "28.0.4",
+                 "Arch" => "arm64",
+                 "Components" => @components
+               }
+             })
+           )},
+          {fn {"docker", ["info" | _], _} -> true end, ok(docker_info())}
+        ])
+
+        assert run_check() == {:error, {:sidecar_host_unsupported, "runc:"}}
+      end
+    end
+
+    property "check/3 never raises on any docker version JSON, with a sound docker info and MemTotal" do
+      FakeExec.script([
+        {fn {"docker", ["version" | _], _} -> true end,
+         fn _call -> Process.get(:docker_version) end},
+        {fn {"docker", ["info" | _], _} -> true end, ok(docker_info())}
+      ])
+
+      check all(
+              components <- list_of(json(), max_length: 4),
+              server <- one_of([json(), constant(%{"Version" => "28.0.4", "Arch" => "arm64"})])
+            ) do
+        version = %{
+          "Server" =>
+            if(is_map(server), do: Map.put(server, "Components", components), else: server)
+        }
+
+        Process.put(:docker_version, ok(JSON.encode!(version)))
+        result = run_check()
+        assert result == {:ok, "arm64"} or refusal?(result), inspect(result)
+      end
+    end
+
     property "check/3 answers {:ok, arch} or a refusal for any docker JSON, never raising" do
       component =
         one_of([
