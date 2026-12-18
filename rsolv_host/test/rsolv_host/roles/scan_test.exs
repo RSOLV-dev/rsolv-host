@@ -288,7 +288,7 @@ defmodule RsolvHost.Roles.ScanTest do
     end
 
     test "anything but a list is null" do
-      for v <- [nil, %{}, "[]", 0, true, %{"path" => ".github/workflows/ci.yml", "bytes" => 1}] do
+      for v <- [nil, %{}, "[]", 0, true, [wf("ci.yml", 1) | :tail], wf("ci.yml", 1)] do
         assert Scan.ci_workflows(v) == nil
       end
     end

@@ -21,6 +21,12 @@ defmodule RsolvHost.Roles.Scan do
   @max_issues 50
   @scan_timeout_ms 30 * 60 * 1_000
 
+  # RFC-151 §5.2 / plan §9 A9: the workflow bounds the platform probes within (T24).
+  @max_workflows 16
+  @max_workflow_bytes 64 * 1024
+  @max_workflow_total 512 * 1024
+  @workflow_path ~r/\A\.github\/workflows\/[A-Za-z0-9._ -]{1,100}\.ya?ml\z/
+
   @doc "Runs the role. `deps`: `:io`, `:probe` and `:stat` (see `RsolvHost.Roles.Work.run/3`)."
   @spec run(map(), map(), keyword()) :: :ok | {:error, term()}
   def run(opts, env, deps \\ []) do
@@ -120,7 +126,11 @@ defmodule RsolvHost.Roles.Scan do
   defp register(ctx, %{"issues" => []}), do: output(ctx, "issues", "[]")
 
   defp register(ctx, %{"issues" => issues} = done) do
-    body = done |> Map.take(["manifest_files", "files_scanned"]) |> Map.put("issues", issues)
+    body =
+      done
+      |> Map.take(["manifest_files", "files_scanned"])
+      |> Map.put("issues", issues)
+      |> Map.put("ci_workflows", ci_workflows(done["ci_workflows"]))
 
     with {:ok, %{req: req, raw: raw}} <- TokenKeeper.token(ctx.keeper),
          {:ok, %{"pipeline_run_id" => run}} when is_binary(run) <-
@@ -133,6 +143,27 @@ defmodule RsolvHost.Roles.Scan do
       _malformed -> {:error, :malformed_response}
     end
   end
+
+  @doc """
+  The scan's workflow listing (untrusted, from the sandbox), relayed only when it is
+  well formed and within bounds; otherwise `nil`, which the platform stores as
+  unknown. Never truncated, so a bad listing can't pass for a shorter good one.
+  """
+  @spec ci_workflows(term()) :: [%{String.t() => String.t() | non_neg_integer()}] | nil
+  def ci_workflows(list) when is_list(list) and length(list) <= @max_workflows do
+    if Enum.all?(list, &workflow?/1) and Enum.uniq_by(list, & &1["path"]) == list and
+         Enum.sum_by(list, & &1["bytes"]) <= @max_workflow_total,
+       do: list
+  end
+
+  def ci_workflows(_other), do: nil
+
+  defp workflow?(%{"path" => path, "bytes" => bytes} = entry)
+       when map_size(entry) == 2 and is_binary(path) and is_integer(bytes) and
+              bytes in 0..@max_workflow_bytes,
+       do: path =~ @workflow_path
+
+  defp workflow?(_entry), do: false
 
   defp output(ctx, name, value) do
     case ctx.env["GITHUB_OUTPUT"] do
