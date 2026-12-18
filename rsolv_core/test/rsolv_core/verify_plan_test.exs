@@ -289,7 +289,7 @@ defmodule RsolvCore.VerifyPlanTest do
   end
 
   describe "decode/1, the plan version" do
-    for v <- [0, 3, "2", "1", 1.0, nil] do
+    for v <- [0, 4, "3", "2", "1", 1.0, nil] do
       test "refuses v #{inspect(v)}" do
         assert VerifyPlan.decode(v2(%{"v" => unquote(v)})) == {:error, :invalid_plan}
         assert VerifyPlan.decode(plan(%{"v" => unquote(v)})) == {:error, :invalid_plan}
