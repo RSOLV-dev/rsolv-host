@@ -13,6 +13,21 @@ defmodule RsolvHost.SidecarHost do
   # ponytail: H and B are G1's to confirm or raise (RFC-151 §2.3); a raise is a host release.
   @host_mib 1536
   @baseline_mib 1229
+  # Defence in depth for CVE-2024-29018, should a later phase use a bridge.
+  @min_engine Version.parse!("26.0.0")
+
+  @typedoc "What the host read about the runner and the engine."
+  @type facts :: %{
+          runner_environment: String.t() | nil,
+          arch: String.t() | nil,
+          engine: String.t() | nil,
+          runc: String.t() | nil,
+          seccomp: boolean(),
+          cgroup: String.t() | nil,
+          mem_total_mib: non_neg_integer()
+        }
+
+  @type refusal :: {:error, {:sidecar_host_unsupported, String.t()}}
 
   @doc "The admission floor in MiB: MemTotal below it is refused (D5)."
   @spec memory_floor_mib() :: pos_integer()
@@ -53,4 +68,52 @@ defmodule RsolvHost.SidecarHost do
   defp admitted?(1, minor, _patch) when minor >= 4, do: true
   defp admitted?(major, _minor, _patch) when major >= 2, do: true
   defp admitted?(_major, _minor, _patch), do: false
+
+  @doc """
+  Judges facts already read, in §2.5's order: the first failing precondition
+  names the refusal.
+  """
+  @spec verdict(facts()) :: :ok | refusal()
+  def verdict(facts) do
+    with :ok <- runner_environment(facts.runner_environment),
+         :ok <- arch(facts.arch),
+         :ok <- engine(facts.engine),
+         :ok <- runc(facts.runc),
+         :ok <- seccomp(facts.seccomp),
+         :ok <- cgroup(facts.cgroup),
+         do: memory(facts.mem_total_mib, memory_floor_mib())
+  end
+
+  defp runner_environment("github-hosted"), do: :ok
+  defp runner_environment(_other), do: refuse("runner_environment")
+
+  defp arch(arch) when arch in ["amd64", "arm64"], do: :ok
+  defp arch(arch), do: refuse("arch:#{arch}")
+
+  defp engine(version), do: admit(engine_admitted?(version), "engine:#{version}")
+
+  defp engine_admitted?(version) when is_binary(version) do
+    case Version.parse(version) do
+      {:ok, %Version{pre: []} = parsed} -> Version.compare(parsed, @min_engine) != :lt
+      _prerelease_or_unparseable -> false
+    end
+  end
+
+  defp engine_admitted?(_version), do: false
+
+  defp runc(version), do: admit(runc_admitted?(version), "runc:#{version}")
+
+  defp seccomp(true), do: :ok
+  defp seccomp(_other), do: refuse("seccomp")
+
+  defp cgroup("2"), do: :ok
+  defp cgroup(version), do: refuse("cgroup:#{version}")
+
+  defp memory(mib, floor) when is_integer(mib) and mib >= floor, do: :ok
+  defp memory(mib, floor), do: refuse("memory:#{mib}:#{floor}")
+
+  defp admit(true, _why), do: :ok
+  defp admit(false, why), do: refuse(why)
+
+  defp refuse(why), do: {:error, {:sidecar_host_unsupported, why}}
 end
