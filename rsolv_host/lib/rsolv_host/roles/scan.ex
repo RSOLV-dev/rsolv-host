@@ -21,10 +21,9 @@ defmodule RsolvHost.Roles.Scan do
   @max_issues 50
   @scan_timeout_ms 30 * 60 * 1_000
 
-  # RFC-151 §5.2 / plan §9 A9: the workflow bounds the platform probes within (T24).
-  @max_workflows 16
-  @max_workflow_bytes 64 * 1024
-  @max_workflow_total 512 * 1024
+  # Plan §4 / T11: the scan reports at most 64 workflows. Sizes are T24's to bound, so
+  # its ci_workflows_too_many / ci_workflows_too_large reasons stay reachable.
+  @max_workflows 64
   @workflow_path ~r/\A\.github\/workflows\/[A-Za-z0-9._ -]{1,100}\.ya?ml\z/
 
   @doc "Runs the role. `deps`: `:io`, `:probe` and `:stat` (see `RsolvHost.Roles.Work.run/3`)."
@@ -146,21 +145,18 @@ defmodule RsolvHost.Roles.Scan do
 
   @doc """
   The scan's workflow listing (untrusted, from the sandbox), relayed only when it is
-  well formed and within bounds; otherwise `nil`, which the platform stores as
+  well formed and at most 64 entries; otherwise `nil`, which the platform stores as
   unknown. Never truncated, so a bad listing can't pass for a shorter good one.
   """
   @spec ci_workflows(term()) :: [%{String.t() => String.t() | non_neg_integer()}] | nil
   def ci_workflows(list) when is_list(list) and length(list) <= @max_workflows do
-    if Enum.all?(list, &workflow?/1) and Enum.uniq_by(list, & &1["path"]) == list and
-         Enum.sum_by(list, & &1["bytes"]) <= @max_workflow_total,
-       do: list
+    if Enum.all?(list, &workflow?/1) and Enum.uniq_by(list, & &1["path"]) == list, do: list
   end
 
   def ci_workflows(_other), do: nil
 
   defp workflow?(%{"path" => path, "bytes" => bytes} = entry)
-       when map_size(entry) == 2 and is_binary(path) and is_integer(bytes) and
-              bytes in 0..@max_workflow_bytes,
+       when map_size(entry) == 2 and is_binary(path) and is_integer(bytes) and bytes >= 0,
        do: path =~ @workflow_path
 
   defp workflow?(_entry), do: false
