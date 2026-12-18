@@ -16,6 +16,7 @@ defmodule RsolvHost.SidecarTest do
   @image_id "sha256:" <> String.duplicate("ab", 32)
   @settings_sha String.duplicate("1", 64)
   @extensions_sha String.duplicate("2", 64)
+  @ns_format "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
 
   setup do
     {:ok, entry} = RsolvCore.Sidecars.fetch("postgres", 17)
@@ -272,10 +273,11 @@ defmodule RsolvHost.SidecarTest do
           [
             {fn {"docker", ["inspect", "--format", "{{json .Mounts}}", _], _} -> true end,
              ok("[]\n")},
-            {fn {"docker",
-                 ["inspect", "--format", "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}", _], _} ->
-               true
-             end, ok("|private\n")},
+            {fn {"docker", ["inspect", "--format", @ns_format, _], _} -> true end,
+             fn
+               {_, [_, _, _, "t"], _} -> ok("|private|none\n")
+               {_, _, _} -> ok("|private|container:t\n")
+             end},
             {fn {"docker", ["exec", _, "psql" | _], _} -> true end, ok(@evidence_out)},
             {fn {"docker", ["inspect", "--format", "{{.Image}}", _], _} -> true end,
              ok(@image_id <> "\n")}
@@ -304,8 +306,8 @@ defmodule RsolvHost.SidecarTest do
                ["create", "--name", @name | _],
                ["inspect", "--format", "{{json .Mounts}}", @id],
                ["start", @id],
-               ["inspect", "--format", "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}", "t"],
-               ["inspect", "--format", "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}", @id],
+               ["inspect", "--format", @ns_format, "t"],
+               ["inspect", "--format", @ns_format, @id],
                ["exec", @id, "pg_isready", "-h", "127.0.0.1", "-p", "5433", "-t", "1"],
                [
                  "exec",
@@ -371,31 +373,44 @@ defmodule RsolvHost.SidecarTest do
                {:error, {:sidecar, :create}, @id}
     end
 
-    for {who, id} <- [{"TEST", "t"}, {"the sidecar", :sidecar}],
-        out <- [
-          "host|private\n",
-          "|shareable\n",
-          "|host\n",
-          "|private|x\n",
-          "|privatex\n",
-          "|private \n",
-          ""
-        ] do
+    for {who, id, out} <-
+          for(
+            out <- [
+              "host|private|none\n",
+              "|shareable|none\n",
+              "|private|bridge\n",
+              "|private|host\n",
+              "|private|container:x\n",
+              "|private|none|x\n",
+              "|private|none \n",
+              "|private\n",
+              ""
+            ],
+            do: {"TEST", "t", out}
+          ) ++
+            for(
+              out <- [
+                "|private|container:t2\n",
+                "|private|container:\n",
+                "|private|container:t \n",
+                "|private|bridge\n",
+                "|private|host\n",
+                "|private|none\n",
+                "host|private|container:t\n",
+                "|shareable|container:t\n",
+                "|private\n",
+                ""
+              ],
+              do: {"the sidecar", :sidecar, out}
+            ) do
       @ns_id id
       @out out
       test "#{who} answering #{inspect(out)} is {:sidecar, :namespaces}", %{entry: e} do
         target = if @ns_id == :sidecar, do: @id, else: @ns_id
 
         assert start(@svc, ctx(e), [
-                 {fn {"docker",
-                      [
-                        "inspect",
-                        "--format",
-                        "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}",
-                        ^target
-                      ], _} ->
-                    true
-                  end, ok(@out)}
+                 {fn {"docker", ["inspect", "--format", @ns_format, ^target], _} -> true end,
+                  ok(@out)}
                ]) == {:error, {:sidecar, :namespaces}, @id}
 
         refute Enum.any?(docker_calls(), &match?(["exec" | _], &1))
@@ -488,22 +503,64 @@ defmodule RsolvHost.SidecarTest do
       end
     end
 
-    test "a failed create is {:sidecar, :create}, with no ID and nothing recorded", %{entry: e} do
+    @by_name ["inspect", "--type", "container", "--format", "{{.Id}}", @name]
+
+    defp create_fails(e, create, by_name) do
       {:ok, created} = Agent.start_link(fn -> [] end)
+      test = self()
 
-      assert start(@svc, ctx(e, %{created: created}), [
-               {fn {"docker", ["create" | _], _} -> true end, ok("Error: conflict", 125)}
-             ]) == {:error, {:sidecar, :create}}
+      by_name = fn _call ->
+        send(test, {:registry_at_lookup, Agent.get(created, & &1)})
+        by_name
+      end
 
-      assert Agent.get(created, & &1) == []
-      assert [["create" | _]] = docker_calls()
+      result =
+        start(@svc, ctx(e, %{created: created}), [
+          {fn {"docker", ["create" | _], _} -> true end, create},
+          {fn {"docker", @by_name, _} -> true end, by_name}
+        ])
+
+      {result, Agent.get(created, & &1)}
     end
 
-    for out <- ["abc\n", String.duplicate("A", 64) <> "\n", ""] do
-      @out out
-      test "create printing #{inspect(out)} is {:sidecar, :create}", %{entry: e} do
-        assert start(@svc, ctx(e), [{fn {"docker", ["create" | _], _} -> true end, ok(@out)}]) ==
-                 {:error, {:sidecar, :create}}
+    for {what, create} <- [
+          {"times out", {:error, :timeout}},
+          {"prints no ID", {:ok, %{status: 0, output: "WARNING: something\n"}}},
+          {"prints an uppercase ID",
+           {:ok, %{status: 0, output: String.duplicate("A", 64) <> "\n"}}},
+          {"prints nothing", {:ok, %{status: 0, output: ""}}},
+          {"exits non-zero", {:ok, %{status: 125, output: "Error: conflict"}}}
+        ] do
+      @create create
+      test "a create that #{what} is recovered by its unique name: found, it's returned for teardown",
+           %{entry: e} do
+        assert {{:error, {:sidecar, :create}, @id}, [{:sidecar, @name}]} =
+                 create_fails(e, @create, ok(@id <> "\n"))
+
+        # The name is in the registry before the lookup can hang or fail.
+        assert_received {:registry_at_lookup, [{:sidecar, @name}]}
+        assert [["create" | _], @by_name] = docker_calls()
+      end
+    end
+
+    test "a failed create whose name Docker doesn't know is {:sidecar, :create}, with no ID",
+         %{entry: e} do
+      assert {{:error, {:sidecar, :create}}, [{:sidecar, @name}]} =
+               create_fails(e, {:error, :timeout}, ok("Error: No such container: #{@name}\n", 1))
+    end
+
+    for {what, lookup} <- [
+          {"times out", {:error, :timeout}},
+          {"answers another name",
+           {:ok, %{status: 1, output: "Error: No such container: other\n"}}},
+          {"answers garbage", {:ok, %{status: 0, output: "abc\n"}}},
+          {"answers two IDs", {:ok, %{status: 0, output: @id <> "\n" <> @id <> "\n"}}}
+        ] do
+      @lookup lookup
+      test "an unrecovered create whose lookup #{what} hands back the name for confirmed teardown",
+           %{entry: e} do
+        assert {{:error, {:sidecar, :create}, @name}, [{:sidecar, @name}]} =
+                 create_fails(e, {:error, :timeout}, @lookup)
       end
     end
 
@@ -547,8 +604,7 @@ defmodule RsolvHost.SidecarTest do
             start(@svc, ctx(e, %{deadline: System.monotonic_time(:millisecond) - 1}), [
               {fn {"docker", ["inspect", "--format", "{{json .Mounts}}", _], _} -> true end,
                mounts},
-              {fn {"docker", ["inspect", "--format", "{{.HostConfig." <> _, _], _} -> true end,
-               ns},
+              {fn {"docker", ["inspect", "--format", @ns_format, _], _} -> true end, ns},
               {fn {"docker", ["exec", _, "pg_isready" | _], _} -> true end, ready},
               {fn {"docker", ["exec", _, "psql" | _], _} -> true end, evidence},
               {fn {"docker", ["inspect", "--format", "{{.Image}}", _], _} -> true end, image}
