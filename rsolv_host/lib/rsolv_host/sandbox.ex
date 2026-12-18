@@ -32,8 +32,7 @@ defmodule RsolvHost.Sandbox do
     :home,
     labels: %{},
     ids: %{},
-    sidecar_ids: [],
-    sidecar_names: [],
+    sidecars: %{},
     dirs: [],
     egress: :proxy
   ]
@@ -50,8 +49,7 @@ defmodule RsolvHost.Sandbox do
           home: Path.t() | nil,
           labels: %{String.t() => String.t()},
           ids: %{optional(:sandbox | :proxy | :network) => String.t()},
-          sidecar_ids: [String.t()],
-          sidecar_names: [String.t()],
+          sidecars: %{String.t() => String.t() | nil},
           dirs: [Path.t()],
           egress: :proxy | :none
         }
@@ -100,11 +98,16 @@ defmodule RsolvHost.Sandbox do
   `:copy_dir`, `:home_dir`, `:uid`, `:gid`, `:proxy_ip`, `:image` and
   optionally `:egress`, `:labels` (label => value), `:read_only` and
   `:services` (the plan's, RFC-151: any makes TEST's limits D5's and maps
-  each alias to its loopback; `start/1` checks their grammar first).
+  each alias to its loopback). Services with a network, or off
+  `RsolvCore.VerifyPlan`'s grammar, raise `ArgumentError`; `start/1` refuses
+  them first, as `{:sandbox_setup, :services_egress | :services}`.
   """
   @spec run_args(map()) :: [String.t()]
   def run_args(opts) do
     egress = Map.get(opts, :egress, :proxy)
+
+    with {:error, {:sandbox_setup, why}} <- services(Map.get(opts, :services, []), egress),
+         do: raise(ArgumentError, "services refused: #{why}")
 
     [
       "run",
@@ -136,12 +139,33 @@ defmodule RsolvHost.Sandbox do
   end
 
   @doc """
-  The name of TEST's sidecar for `svc`: `<TEST's name>-svc-<kind>`. Teardown
-  removes and confirms it by this name too, so a sidecar whose `docker create`
+  The name of TEST's sidecar for `svc`: `<TEST's name>-svc-<kind>`. `start/1`
+  records one per service; until `record_sidecar/3` gives it an ID, teardown
+  removes and confirms it by this name, so a sidecar whose `docker create`
   answered no ID is never left behind.
   """
   @spec sidecar_name(t(), %{kind: String.t()}) :: String.t()
   def sidecar_name(sbx, %{kind: kind}), do: sbx.container <> "-svc-" <> kind
+
+  @doc """
+  Records `answer` as the ID of the sidecar `start/1` named `name`, when it is
+  a container ID (64 lowercase hex). Anything else, such as the name itself
+  from `RsolvHost.Sidecar.start/2`, or a name it didn't make, changes nothing:
+  teardown then goes by the name.
+  """
+  @spec record_sidecar(t(), String.t(), term()) :: t()
+  def record_sidecar(%__MODULE__{sidecars: sidecars} = sbx, name, answer)
+      when is_map_key(sidecars, name) and is_binary(answer) do
+    if answer =~ ~r/\A[0-9a-f]{64}\z/,
+      do: %{sbx | sidecars: Map.put(sidecars, name, answer)},
+      else: sbx
+  end
+
+  def record_sidecar(sbx, _name, _answer), do: sbx
+
+  @doc "The sidecar IDs recorded so far (for `RsolvHost.Sidecar.after_exec/1`), in name order."
+  @spec sidecar_ids(t()) :: [String.t()]
+  def sidecar_ids(sbx), do: for({_name, id} <- Enum.sort(sbx.sidecars), id, do: id)
 
   @doc "TEST's memory limit, in MiB, on a sidecar plan (RFC-151 D5)."
   @spec sidecar_test_memory_mib() :: pos_integer()
@@ -234,7 +258,7 @@ defmodule RsolvHost.Sandbox do
         egress: egress
       }
 
-      start(%{sbx | sidecar_names: Enum.map(services, &sidecar_name(sbx, &1))}, image, opts)
+      start(%{sbx | sidecars: Map.new(services, &{sidecar_name(sbx, &1), nil})}, image, opts)
     end
   end
 
@@ -718,7 +742,7 @@ defmodule RsolvHost.Sandbox do
   def stop(nil, _io), do: :ok
 
   def stop(sbx, io) do
-    removed = remove_all(sbx, fn -> @setup_timeout_ms end)
+    removed = remove_all(sbx, @setup_timeout_ms)
 
     remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]))
 
@@ -729,10 +753,11 @@ defmodule RsolvHost.Sandbox do
   end
 
   @doc """
-  `stop/2`, confirmed (RFC-150 §5, B2 and B7): `docker rm -f` of the sandbox's
-  sidecars, the sandbox and its proxy must exit 0, and then `docker inspect` of
-  each must answer
-  that there's no such container. Only then does it remove the network and
+  `stop/2`, confirmed (RFC-150 §5, B2 and B7): one `docker rm -f` of the
+  sandbox's sidecars (each by its recorded ID, else by name), the sandbox and
+  its proxy must exit 0 (or answer only "No such container" for sidecar names),
+  then `docker inspect` of each must answer that there's no such container,
+  and `docker network rm` of its network must exit 0. Only then does it remove
   the directories the sandbox made, and answer `:ok`. A failure, a timeout,
   any other answer, or a sandbox whose container ID was never recorded, is
   `:error`, and every directory stays: something may still be running in
@@ -744,36 +769,60 @@ defmodule RsolvHost.Sandbox do
   def stop_confirmed(nil, _io, _deadline), do: :ok
 
   def stop_confirmed(%__MODULE__{ids: %{sandbox: _}} = sbx, io, deadline) do
-    ids = Enum.uniq(sbx.sidecar_ids ++ containers(sbx))
     # 60 s per call, or what's left before the deadline.
     limit = fn -> @setup_timeout_ms |> within(deadline) |> elem(0) end
 
-    with :ok <- remove_all(sbx, limit),
-         true <- Enum.all?(ids, &gone?(sbx.exec, &1, limit.())) do
-      remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]), limit.())
+    gone =
+      remove_all(sbx, limit.()) == :ok and
+        Enum.all?(containers(sbx), &gone?(sbx.exec, &1, limit.()))
+
+    # Attempted whatever came before: a network left behind is a failed teardown too.
+    network = remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]), limit.())
+
+    if gone and network == :ok do
       Enum.each(sbx.dirs, &remove_dir(&1, io))
     else
-      _not_confirmed -> :error
+      :error
     end
   end
 
   def stop_confirmed(_unrecorded, _io, _deadline), do: :error
 
-  # Docker's CLI removes an rm's arguments in parallel, and one container named
-  # twice (by ID and by name) fails as "already in progress". So the recorded
-  # sidecar IDs go first, alone; then each sidecar by name (`rm -f` of a name
-  # that's gone exits 0), the sandbox and its proxy.
-  defp remove_all(sbx, limit) do
-    with :ok <- remove(sbx.exec, ["rm", "-f", "-v"], Enum.uniq(sbx.sidecar_ids), limit.()),
-         do: remove(sbx.exec, rm(sbx), containers(sbx), limit.())
+  # One rm for every container, each named once: Docker's CLI removes an rm's
+  # arguments in parallel, and a container named twice (by ID and by name) is
+  # "already in progress". A sidecar goes by its recorded ID, else by name.
+  defp containers(sbx),
+    do:
+      for({name, id} <- Enum.sort(sbx.sidecars), do: id || name) ++
+        Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
+
+  # An engine may answer an `rm -f` of a name that's gone with an error: that
+  # answer, exactly, for a sidecar with no recorded ID, is no failure.
+  defp remove_all(sbx, limit_ms) do
+    names = for {name, nil} <- sbx.sidecars, do: name
+
+    case remove_answer(sbx.exec, rm(sbx), containers(sbx), limit_ms) do
+      :ok -> :ok
+      {:failed, output} -> only_gone(output, names)
+    end
   end
 
-  defp containers(sbx),
-    do: Enum.uniq(sbx.sidecar_names) ++ Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
+  defp only_gone(output, names) do
+    lines = String.split(output, "\n", trim: true)
+
+    if lines != [] and Enum.all?(lines, &no_such?(&1, names)), do: :ok, else: :error
+  end
+
+  defp no_such?(line, names) do
+    Enum.any?(names, fn name ->
+      line =~
+        ~r/\A(?:Error response from daemon|Error|error): No such container: #{Regex.escape(name)}\z/
+    end)
+  end
 
   # A sidecar's VOLUME without its tmpfs would be an anonymous volume that
   # outlives `rm -f`; without sidecars the call is host 0.2.2's.
-  defp rm(%{sidecar_ids: [], sidecar_names: []}), do: ["rm", "-f"]
+  defp rm(%{sidecars: sidecars}) when map_size(sidecars) == 0, do: ["rm", "-f"]
   defp rm(_sbx), do: ["rm", "-f", "-v"]
 
   defp gone?(_exec, _id, 0), do: false
@@ -808,9 +857,20 @@ defmodule RsolvHost.Sandbox do
   defp remove(_exec, _command, _ids, 0), do: :error
 
   defp remove(exec, command, ids, limit_ms) do
+    case remove_answer(exec, command, ids, limit_ms) do
+      :ok -> :ok
+      {:failed, _output} -> :error
+    end
+  end
+
+  defp remove_answer(_exec, _command, [], _limit_ms), do: :ok
+  defp remove_answer(_exec, _command, _ids, 0), do: {:failed, ""}
+
+  defp remove_answer(exec, command, ids, limit_ms) do
     case exec.run("docker", command ++ ids, timeout_ms: limit_ms) do
       {:ok, %{status: 0}} -> :ok
-      _failed -> :error
+      {:ok, %{output: output}} when is_binary(output) -> {:failed, output}
+      _failed -> {:failed, ""}
     end
   end
 
