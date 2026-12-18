@@ -1,0 +1,6 @@
+{"source": "GET https://api.github.com/advisories/<id>: .vulnerabilities[] where .package.name == \"github.com/opencontainers/runc\", .vulnerable_version_range verbatim (checked 2026-12-17)",
+ "advisories": [
+  {"id": "GHSA-cgrx-mc8f-2prm", "ranges": ["<= 1.2.7", ">= 1.3.0-rc.1, <= 1.3.2", ">= 1.4.0-rc.1, <= 1.4.0-rc.2"]},
+  {"id": "GHSA-9493-h29p-rfm2", "ranges": ["<= 1.2.7", ">= 1.3.0-rc.1, <= 1.3.2", ">= 1.4.0-rc.1, <= 1.4.0-rc.2"]},
+  {"id": "GHSA-qw9x-cqr3-wc7r", "ranges": [">= 1.0.0-rc3, <= 1.2.7", ">= 1.3.0-rc.1, <= 1.3.2", ">= 1.4.0-rc.1, <= 1.4.0-rc.2"]}
+]}
