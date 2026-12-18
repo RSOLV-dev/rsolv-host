@@ -23,6 +23,15 @@ defmodule RsolvHost.FakeExecTest do
              ]
     end
 
+    test "prints the container's ID for docker create --name, as Docker does" do
+      FakeExec.script([])
+
+      assert {:ok, %{status: 0, output: output}} =
+               FakeExec.run("docker", ["create", "--name", "x", "--pull", "never", "img"], [])
+
+      assert output == FakeExec.docker_id("x") <> "\n"
+    end
+
     test "is scoped to the test process and the processes it starts" do
       FakeExec.script([])
       Task.await(Task.async(fn -> FakeExec.run("cp", [], []) end))
