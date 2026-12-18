@@ -1197,6 +1197,60 @@ defmodule RsolvHost.SandboxTest do
       end
     end
 
+    # Exec merges stdout into stderr: a failed rm -f also echoes what it removed.
+    test "is :ok when a failed rm -f echoes what it removed beside a name's no-such answer",
+         %{tmp_dir: dir} do
+      FakeExec.script([
+        {fn {"docker", ["rm" | _], _} -> true end,
+         fn {"docker", ["rm", "-f", "-v" | targets], _} ->
+           removed = Enum.reject(targets, &(&1 == "rsolv-41-7-work-svc-postgres"))
+
+           {:ok,
+            %{
+              status: 1,
+              output:
+                Enum.map_join(removed, "", &(&1 <> "\n")) <>
+                  "Error response from daemon: No such container: rsolv-41-7-work-svc-postgres\n"
+            }}
+         end},
+        gone()
+      ])
+
+      sbx =
+        dir
+        |> with_services(["postgres", "redis"])
+        |> Sandbox.record_sidecar(sidecar("redis"), sidecar_id("redis"))
+
+      assert Sandbox.stop_confirmed(sbx, :stdio, nil) == :ok
+      refute File.exists?(home(dir))
+    end
+
+    @missing "Error response from daemon: No such container: rsolv-41-7-work-svc-postgres"
+
+    defp answer_lines(:stranger, _targets), do: ["something else", @missing]
+    defp answer_lines(:other_id, _targets), do: [String.duplicate("a", 64), @missing]
+    defp answer_lines(:no_missing, targets), do: targets
+
+    for {label, mode} <- [
+          {"a line it didn't ask for", :stranger},
+          {"an ID it didn't pass", :other_id},
+          {"what it removed with nothing missing", :no_missing}
+        ] do
+      test "is :error when a failed rm -f answers #{label}", %{tmp_dir: dir} do
+        FakeExec.script([
+          {fn {"docker", ["rm" | _], _} -> true end,
+           fn {"docker", ["rm", "-f", "-v" | targets], _} ->
+             lines = answer_lines(unquote(mode), targets)
+             {:ok, %{status: 1, output: Enum.map_join(lines, "", &(&1 <> "\n"))}}
+           end},
+          gone()
+        ])
+
+        assert Sandbox.stop_confirmed(with_services(dir, ["postgres"]), :stdio, nil) == :error
+        assert File.dir?(home(dir))
+      end
+    end
+
     test "a failed rm has still asked Docker to remove every container, in one rm",
          %{tmp_dir: dir} do
       FakeExec.script([
@@ -1318,6 +1372,31 @@ defmodule RsolvHost.SandboxTest do
 
       assert Sandbox.stop_confirmed(with_services(dir, []), :stdio, nil) == :ok
       assert rms() == [["rm", "-f", test_id()]]
+    end
+  end
+
+  describe "T10 BLOCKER (review #30): cleanup after a cancelled job removes anonymous volumes" do
+    # T10 must remove this skip and make it pass: a sidecar killed with its job
+    # would otherwise leave an anonymous volume on the runner. The SIGTERM
+    # trap's own `rm -f` of the recorded IDs (`trap_sigterm/2`) needs `-v` too;
+    # it runs only under a real SIGTERM, so T10 covers it with its trap test.
+    @tag :t10_blocker
+    @tag skip: "T10 BLOCKER: remove_listed/3 (remove_stale/2, the SIGTERM sweep) must rm -f -v"
+    test "remove_stale/2 removes what it lists with -v" do
+      FakeExec.script([
+        {fn {"docker", ["ps", "-a" | _], _} -> true end, ok("aaa\t1\n")},
+        {fn {"docker", ["network", "ls" | _], _} -> true end, ok("")}
+      ])
+
+      labels = %{
+        "rsolv.repo" => "acme/app",
+        "rsolv.run" => "41",
+        "rsolv.issue" => "7",
+        "rsolv.attempt" => "2"
+      }
+
+      assert Sandbox.remove_stale(labels, FakeExec) == :ok
+      assert ["rm", "-f", "-v", "aaa"] in docker_args()
     end
   end
 end
