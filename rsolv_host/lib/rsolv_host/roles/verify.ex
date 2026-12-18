@@ -103,6 +103,8 @@ defmodule RsolvHost.Roles.Verify do
     Workspace
   }
 
+  alias RsolvHost.Roles.Scan
+
   @bootstrap_timeout_ms 900_000
   @bootstrap_max_bytes 1024 * 1024
   @prepare_timeout_ms 300_000
@@ -249,12 +251,14 @@ defmodule RsolvHost.Roles.Verify do
 
   defp verify(ctx) do
     with {:ok, ctx} <- bound(ctx),
-         {:ok, paths} <- touched_paths(ctx),
-         {:ok, facts} <- BaseFactsReader.read(ctx.workspace, ctx.base, paths),
+         {:ok, answer} <- touched_paths(ctx),
+         {:ok, facts} <-
+           BaseFactsReader.read(ctx.workspace, ctx.base, answer.paths, optional: answer.optional),
          ctx = Map.put(ctx, :base_bytes, base_bytes(facts)),
          {:ok, verdict} <- call(ctx, :base_facts, [BaseFacts.to_json(facts)]),
          :ok <- accepted(verdict),
          {:ok, plan} <- plan(ctx, verdict),
+         :ok <- touched(plan, answer.touched),
          {:ok, %{"files" => files}} <- call(ctx, :post_images, []),
          {:ok, images} <- PostImages.checked(files, plan.change_set) do
       prove(ctx, plan, images)
@@ -288,11 +292,39 @@ defmodule RsolvHost.Roles.Verify do
   end
 
   defp touched_paths(ctx) do
-    case call(ctx, :touched_paths, []) do
-      {:ok, %{"paths" => paths}} when is_list(paths) -> {:ok, paths}
-      {:ok, _malformed} -> {:error, :malformed_response}
-      error -> error
+    with {:ok, answer} <- call(ctx, :touched_paths, []), do: touched_answer(answer)
+  end
+
+  @doc """
+  The platform's touched-paths answer, checked (RFC-151 T10c): `paths`, the
+  ones the patches touch (`touched`, every path when an answer from before
+  RFC-151 lacks it) and the workflow probes the base-facts reader may drop
+  (`optional`, none when absent). Both must be within `paths`, and no
+  `optional` path may be touched or anything but a workflow file, so a
+  touched path is always read.
+  """
+  @spec touched_answer(term()) ::
+          {:ok, %{paths: list(), touched: list(), optional: list()}}
+          | {:error, :invalid_touched_paths | :malformed_response}
+  def touched_answer(%{"paths" => paths} = answer) when is_list(paths) do
+    case {Map.get(answer, "touched", paths), Map.get(answer, "optional", [])} do
+      {touched, optional} when is_list(touched) and is_list(optional) ->
+        if touched -- paths == [] and optional -- paths == [] and
+             Enum.all?(optional, &(Scan.workflow_path?(&1) and &1 not in touched)),
+           do: {:ok, %{paths: paths, touched: touched, optional: optional}},
+           else: {:error, :invalid_touched_paths}
+
+      _malformed ->
+        {:error, :malformed_response}
     end
+  end
+
+  def touched_answer(_malformed), do: {:error, :malformed_response}
+
+  # The platform can neither leave a changed path out of `touched` nor pass
+  # it off as optional: either way its base wasn't required.
+  defp touched(plan, touched) do
+    if Enum.all?(plan.change_set, &(&1.path in touched)), do: :ok, else: {:error, :invalid_plan}
   end
 
   # Every touched regular base blob's bytes, read from git before any sandbox:

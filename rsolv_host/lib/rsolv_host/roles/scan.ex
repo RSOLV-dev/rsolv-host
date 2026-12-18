@@ -156,10 +156,14 @@ defmodule RsolvHost.Roles.Scan do
   def ci_workflows(_other), do: nil
 
   defp workflow?(%{"path" => path, "bytes" => bytes} = entry)
-       when map_size(entry) == 2 and is_binary(path) and is_integer(bytes) and bytes >= 0,
-       do: path =~ @workflow_path
+       when map_size(entry) == 2 and is_integer(bytes) and bytes >= 0,
+       do: workflow_path?(path)
 
   defp workflow?(_entry), do: false
+
+  @doc "Whether `path` is a workflow file the scan may list (plan §4), as the verify role's `optional` paths must be."
+  @spec workflow_path?(term()) :: boolean()
+  def workflow_path?(path), do: is_binary(path) and path =~ @workflow_path
 
   defp output(ctx, name, value) do
     case ctx.env["GITHUB_OUTPUT"] do
