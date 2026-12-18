@@ -71,7 +71,7 @@ defmodule RsolvHost.Sidecar do
   def image_ref(_entry, _arch), do: :error
 
   @doc """
-  The `docker create` argv (§2.2). `--pull never`: only the image `pull/3`
+  The `docker create` argv (§2.2). `--pull never`: only the image `pull/5`
   verified is ever created. Raises on an entry `image_ref/2` refuses;
   `start/2` refuses those before calling it.
   """
@@ -132,16 +132,19 @@ defmodule RsolvHost.Sidecar do
   end
 
   @doc """
-  Pulls `entry`'s image for `arch` by digest, then requires `docker image
+  Pulls `entry`'s image for `svc` and `arch` by digest, then requires `docker image
   inspect` to report exactly that architecture and that `image@digest` among
   its repo digests (§4.1). Called before RED's BUILD, so the pull's disk lands
-  before any disk baseline (§2.3). `entry` must be exactly the pin table's,
-  or it is `{:sidecar, :image}` before any docker call (`opts`'
-  `allow_unpinned: true` lifts that in a test build only).
+  before any disk baseline (§2.3). `entry` must be for `svc`'s kind and
+  major, and exactly the pin table's, or it is `{:sidecar, :image}` before
+  any docker call (`opts`' `allow_unpinned: true` lifts only the second, in
+  a test build only).
   """
-  @spec pull(map(), term(), module(), keyword()) :: :ok | {:error, {:sidecar, :pull | :image}}
-  def pull(entry, arch, exec, opts \\ []) do
-    with true <- pinned?(entry, opts[:allow_unpinned]),
+  @spec pull(service(), map(), term(), module(), keyword()) ::
+          :ok | {:error, {:sidecar, :pull | :image}}
+  def pull(svc, entry, arch, exec, opts \\ []) do
+    with true <- serves?(entry, svc),
+         true <- pinned?(entry, opts[:allow_unpinned]),
          {:ok, ref} <- image_ref(entry, arch) do
       pull_ref(ref, arch, exec)
     else
@@ -149,12 +152,11 @@ defmodule RsolvHost.Sidecar do
     end
   end
 
-  # The guard sits here, at the sink, whatever the caller resolved.
+  # The guard sits here, at the sink, whatever the caller resolved; both
+  # callers check `serves?/2` first, so `entry` has a kind and major.
   defp pinned?(%{kind: kind, major: major} = entry, allow_unpinned) do
     (@hooks and allow_unpinned == true) or RsolvCore.Sidecars.fetch(kind, major) == {:ok, entry}
   end
-
-  defp pinned?(_entry, _allow_unpinned), do: false
 
   defp serves?(%{kind: kind, major: major}, %{kind: kind, major: major}), do: true
   defp serves?(_entry, _svc), do: false

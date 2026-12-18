@@ -43,7 +43,7 @@ defmodule RsolvHost.SandboxSidecarDockerTest do
     # Registered before anything is made: both names are unique to this test.
     on_exit(fn -> docker(["rm", "-f", "-v", sidecar_name, name]) end)
 
-    assert Sidecar.pull(e, arch, Exec) == :ok
+    assert Sidecar.pull(svc, e, arch, Exec) == :ok
     before = volumes()
     copy = Path.join(dir, "work")
     File.mkdir_p!(copy)
