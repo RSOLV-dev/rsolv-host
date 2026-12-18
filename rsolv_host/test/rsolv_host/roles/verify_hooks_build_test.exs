@@ -129,12 +129,8 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
     assert found.uses |> Enum.reject(&match?({:dep, _}, &1)) |> Enum.frequencies() ==
              %{{:run, :var} => 2, {:run, :atom} => 1}
 
-    assert found.dep_defs ==
-             [
-               strip(
-                 quote(do: defp(dep(ctx, key, default), do: Keyword.get(ctx.deps, key, default)))
-               )
-             ]
+    dep = "defp dep(ctx, key, default), do: Keyword.get(ctx.deps, key, default)"
+    assert found.dep_defs == [strip(Code.string_to_quoted!(dep))]
 
     assert found.atom_builders == []
     # Only `hook/3` reads by a key it was passed.
