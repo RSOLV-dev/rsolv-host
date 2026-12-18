@@ -72,4 +72,56 @@ defmodule RsolvHost.SidecarHostTest do
       assert SidecarHost.mem_total_mib("MemTotal: 8 MB\n") == :error
     end
   end
+
+  describe "verdict/1 (refuse, don't degrade)" do
+    # The P0-measured hosted arm64 runner (RFC-151 §2.5 "Measured").
+    @ok %{
+      runner_environment: "github-hosted",
+      engine: "28.0.4",
+      runc: "1.5.3",
+      seccomp: true,
+      cgroup: "2",
+      mem_total_mib: 7905,
+      arch: "arm64"
+    }
+
+    test "admits the measured hosted runners, and MemTotal exactly at the floor" do
+      assert SidecarHost.verdict(@ok) == :ok
+      assert SidecarHost.verdict(%{@ok | arch: "amd64", mem_total_mib: 7931}) == :ok
+      assert SidecarHost.verdict(%{@ok | mem_total_mib: 7373}) == :ok
+      assert SidecarHost.verdict(%{@ok | engine: "26.0.0"}) == :ok
+    end
+
+    for {key, value, why} <- [
+          {:runner_environment, "self-hosted", "runner_environment"},
+          {:runner_environment, nil, "runner_environment"},
+          {:arch, nil, "arch:"},
+          {:arch, "s390x", "arch:s390x"},
+          {:engine, "25.0.5", "engine:25.0.5"},
+          {:engine, "29.0.0-rc.1", "engine:29.0.0-rc.1"},
+          {:engine, nil, "engine:"},
+          {:runc, "1.4.0-rc.3", "runc:1.4.0-rc.3"},
+          {:runc, nil, "runc:"},
+          {:seccomp, false, "seccomp"},
+          {:cgroup, "1", "cgroup:1"},
+          {:cgroup, nil, "cgroup:"},
+          {:mem_total_mib, 7372, "memory:7372:7373"}
+        ] do
+      @key key
+      @value value
+      @why why
+      test "#{key}=#{inspect(value)} is refused as #{why}" do
+        assert SidecarHost.verdict(Map.put(@ok, @key, @value)) ==
+                 {:error, {:sidecar_host_unsupported, @why}}
+      end
+    end
+
+    test "checks in §2.5 order: the first failing precondition names the refusal" do
+      assert SidecarHost.verdict(%{@ok | runner_environment: "self-hosted", runc: "1.2.7"}) ==
+               {:error, {:sidecar_host_unsupported, "runner_environment"}}
+
+      assert SidecarHost.verdict(%{@ok | runc: "1.2.7", mem_total_mib: 1}) ==
+               {:error, {:sidecar_host_unsupported, "runc:1.2.7"}}
+    end
+  end
 end
