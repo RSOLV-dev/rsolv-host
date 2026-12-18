@@ -125,16 +125,25 @@ defmodule RsolvHost.SidecarHost do
   # default), "unconfined", or a custom profile's path. nil: no seccomp entry.
   defp seccomp_profile(nil), do: {:ok, nil}
 
+  # An entry that repeats a key is unreadable: no value of it can be trusted.
   defp seccomp_profile(options) when is_list(options) do
-    if Enum.all?(options, &is_binary/1),
-      do: {:ok, Enum.find_value(options, &seccomp_entry/1)},
-      else: :error
+    with true <- Enum.all?(options, &is_binary/1),
+         entries = Enum.map(options, &pairs/1),
+         true <- Enum.all?(entries, &unique_keys?/1) do
+      {:ok, Enum.find_value(entries, &seccomp_entry/1)}
+    else
+      false -> :error
+    end
   end
 
   defp seccomp_profile(_malformed), do: :error
 
-  defp seccomp_entry(option) do
-    pairs = option |> String.split(",") |> Map.new(&pair/1)
+  defp pairs(option), do: option |> String.split(",") |> Enum.map(&pair/1)
+
+  defp unique_keys?(pairs), do: length(Enum.uniq_by(pairs, &elem(&1, 0))) == length(pairs)
+
+  defp seccomp_entry(pairs) do
+    pairs = Map.new(pairs)
     if pairs["name"] == "seccomp", do: pairs["profile"] || ""
   end
 
