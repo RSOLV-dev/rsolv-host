@@ -2,7 +2,10 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
   # RFC-151 T10b: the verify role's hooks exist only in a test build. This
   # compiles the real sources under `Mix.env() == :prod`, as `mix release`
   # does, into renamed probe modules, and inspects what a release would get.
-  # Mix.env is global, so this module runs alone.
+  # The guard is a release's `known_deps/1`, which keeps only the general
+  # deps; the source checks below are a lint on top of it, which code can get
+  # past (e.g. `apply/3`, `Map.values/1`). Mix.env is global, so this module
+  # runs alone.
   use ExUnit.Case, async: false
 
   alias RsolvHost.FakeExec
@@ -14,12 +17,14 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
   @general [:io, :probe, :stat, :budget_ms, :disk_poll_ms, :disk_allowance_bytes, :meminfo]
   @hooks @hook_only ++ [:allow_unpinned]
 
-  # Compiles `path` as `probe` under `env`; the probe is unloaded on exit.
-  defp compile_as(path, module, probe, env) do
+  # Compiles `path` as `probe` under `env`, its source passed through
+  # `rewrite` first; the probe is unloaded on exit.
+  defp compile_as(path, module, probe, env, rewrite \\ & &1) do
     source =
       path
       |> File.read!()
       |> String.replace("defmodule #{inspect(module)} do", "defmodule #{inspect(probe)} do")
+      |> rewrite.()
 
     previous = Mix.env()
     Mix.env(env)
@@ -72,7 +77,8 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
     for hook <- @hooks, do: refute(hook in prod_atoms, inspect(hook))
   end
 
-  # The role's `deps` are confined: the `:deps` atom and a `deps` variable
+  # A lint, not the guard (that is `known_deps/1`, tested below): the role's
+  # `deps` are confined: the `:deps` atom and a `deps` variable
   # appear only in `run/3` (its parameter, once into `known_deps/1`, and the
   # one `deps:` key of the context) and in `dep/3`, the one function that reads
   # them, which must be exactly `Keyword.get(ctx.deps, key, default)`. Every
@@ -123,7 +129,7 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
   defp fun_name({:when, _, [head | _]}), do: fun_name(head)
   defp fun_name({name, _, _}), do: name
 
-  test "the role's deps are confined to run/3 and dep/3, every key is classified, and a prod build holds no hook-only one" do
+  test "lint: the role's deps are read only through run/3 and dep/3, every key is classified, and a prod build names no hook-only one" do
     found = confinement(File.read!(verify_source()))
 
     assert found.uses |> Enum.reject(&match?({:dep, _}, &1)) |> Enum.frequencies() ==
@@ -143,6 +149,19 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
       atoms(compile_as(verify_source(), RsolvHost.Roles.Verify, VerifyProdKeysProbe, :prod))
 
     for hook <- @hook_only, do: refute(hook in prod_atoms, inspect(hook))
+  end
+
+  test "the guard: a prod build's known_deps/1 keeps exactly the general deps, whatever it is given" do
+    # `known_deps/1` is private; the probe alone makes it public to call it.
+    public = &String.replace(&1, "defp known_deps(given)", "def known_deps(given)")
+    probe = Module.concat(["VerifyProdGuardProbe"])
+    compile_as(verify_source(), RsolvHost.Roles.Verify, probe, :prod, public)
+    given = for key <- @general ++ @hook_only ++ [:allow_unpinned, :evil], do: {key, key}
+
+    kept = probe.known_deps(given)
+
+    assert Enum.sort(Keyword.keys(kept)) == Enum.sort(@general)
+    assert kept == Keyword.take(given, @general)
   end
 
   test "a prod build of Sidecar ignores allow_unpinned: an off-table entry is refused before any docker call" do
