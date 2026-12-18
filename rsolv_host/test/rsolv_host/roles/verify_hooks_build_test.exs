@@ -72,65 +72,76 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
     for hook <- @hooks, do: refute(hook in prod_atoms, inspect(hook))
   end
 
-  # Every `deps` read in the role's source: `Keyword.get/take/has_key?/fetch`
-  # or `[]` on `ctx.deps` (or `run/3`'s `deps`). A read by a non-literal key
-  # is recorded with the function it is in; `hook/3`'s callers name their
-  # keys as literals. Any other use of `ctx.deps` is a stray.
-  defp deps_reads(source) do
-    acc = %{keys: [], dynamic: [], stray: [], fun: nil}
-    {_ast, acc} = source |> Code.string_to_quoted!() |> Macro.prewalk(acc, &read/2)
+  # The role's `deps` are confined: the `:deps` atom and a `deps` variable
+  # appear only in `run/3` (its parameter, once into `known_deps/1`, and the
+  # one `deps:` key of the context) and in `dep/3`, the one function that reads
+  # them, which must be exactly `Keyword.get(ctx.deps, key, default)`. Every
+  # other read is `dep(ctx, <literal key>, default)`, except `hook/3`'s, whose
+  # callers name their keys as literals. Any other shape (`Map.get(ctx,
+  # :deps)`, `ctx[:deps]`, `%{deps: d} = ctx`, an alias in `run/3`) puts the
+  # atom or the variable somewhere else; an atom built at runtime is banned.
+  defp confinement(source) do
+    acc = %{fun: nil, uses: [], keys: [], dynamic: [], dep_defs: [], atom_builders: []}
+    {_ast, acc} = source |> Code.string_to_quoted!() |> Macro.prewalk(acc, &walk/2)
     acc
   end
 
-  defp read({def, _, [head | _]} = node, acc) when def in [:def, :defp],
-    do: {node, %{acc | fun: fun_name(head)}}
+  defp walk({def, _, [head | _]} = node, acc) when def in [:def, :defp] do
+    acc = %{acc | fun: fun_name(head)}
 
-  defp read({{:., _, [{:__aliases__, _, [:Keyword]}, f]}, meta, [deps, key | rest]} = node, acc)
-       when f in [:get, :take, :has_key?, :fetch] do
-    if deps?(deps), do: {{:read, meta, rest}, key(key, acc)}, else: {node, acc}
+    if acc.fun == :dep,
+      do: {node, %{acc | dep_defs: [strip(node) | acc.dep_defs]}},
+      else: {node, acc}
   end
 
-  defp read({{:., _, [Access, :get]}, meta, [deps, key]} = node, acc) do
-    if deps?(deps), do: {{:read, meta, []}, key(key, acc)}, else: {node, acc}
+  defp walk({:deps, _, ctx} = node, acc) when is_atom(ctx),
+    do: {node, %{acc | uses: [{acc.fun, :var} | acc.uses]}}
+
+  defp walk(:deps = node, acc), do: {node, %{acc | uses: [{acc.fun, :atom} | acc.uses]}}
+
+  defp walk({name, _, [_ctx, key | _]} = node, acc) when name in [:dep, :hook] do
+    if is_atom(key),
+      do: {node, %{acc | keys: [key | acc.keys]}},
+      else: {node, %{acc | dynamic: [acc.fun | acc.dynamic]}}
   end
 
-  defp read({:hook, _, [_ctx, key, _arg]} = node, acc) when is_atom(key),
-    do: {node, %{acc | keys: [key | acc.keys]}}
+  defp walk({{:., _, [mod, f]}, _, _} = node, acc)
+       when (mod in [:erlang] and
+               f in [
+                 :binary_to_atom,
+                 :list_to_atom,
+                 :binary_to_existing_atom,
+                 :list_to_existing_atom
+               ]) or
+              (is_tuple(mod) and f in [:to_atom, :to_existing_atom]),
+       do: {node, %{acc | atom_builders: [{acc.fun, f} | acc.atom_builders]}}
 
-  defp read({{:., _, [{:ctx, _, _}, :deps]}, _, _} = node, acc),
-    do: {node, %{acc | stray: [{acc.fun, Macro.to_string(node)} | acc.stray]}}
+  defp walk(node, acc), do: {node, acc}
 
-  defp read({:deps, _, ctx} = node, acc) when is_atom(ctx) and acc.fun != :run,
-    do: {node, %{acc | stray: [{acc.fun, :deps} | acc.stray]}}
-
-  defp read(node, acc), do: {node, acc}
-
-  defp deps?({{:., _, [{:ctx, _, _}, :deps]}, _, _}), do: true
-  defp deps?({:deps, _, ctx}) when is_atom(ctx), do: true
-  defp deps?(_other), do: false
-
-  defp key(key, acc) when is_atom(key), do: %{acc | keys: [key | acc.keys]}
-
-  defp key(keys, acc) when is_list(keys) do
-    if Enum.all?(keys, &is_atom/1),
-      do: %{acc | keys: keys ++ acc.keys},
-      else: %{acc | dynamic: [acc.fun | acc.dynamic]}
-  end
-
-  defp key(_dynamic, acc), do: %{acc | dynamic: [acc.fun | acc.dynamic]}
+  defp strip(ast), do: Macro.prewalk(ast, &Macro.update_meta(&1, fn _ -> [] end))
 
   defp fun_name({:when, _, [head | _]}), do: fun_name(head)
   defp fun_name({name, _, _}), do: name
 
-  test "every deps key the role reads is classified, and a prod build holds none of the hook-only ones" do
-    reads = deps_reads(File.read!(verify_source()))
+  test "the role's deps are confined to run/3 and dep/3, every key is classified, and a prod build holds no hook-only one" do
+    found = confinement(File.read!(verify_source()))
 
-    assert reads.stray == []
+    assert found.uses |> Enum.reject(&match?({:dep, _}, &1)) |> Enum.frequencies() ==
+             %{{:run, :var} => 2, {:run, :atom} => 1}
+
+    assert found.dep_defs ==
+             [
+               strip(
+                 quote(do: defp(dep(ctx, key, default), do: Keyword.get(ctx.deps, key, default)))
+               )
+             ]
+
+    assert found.atom_builders == []
     # Only `hook/3` reads by a key it was passed.
-    assert Enum.uniq(reads.dynamic) == [:hook]
-    assert Enum.uniq(reads.keys) -- (@hook_only ++ @general) == []
+    assert found.dynamic |> Enum.reject(&(&1 == :dep)) |> Enum.uniq() == [:hook]
+    assert Enum.uniq(found.keys) -- (@hook_only ++ @general) == []
     # The control: the list isn't stale.
-    assert @hook_only -- reads.keys == []
+    assert @hook_only -- found.keys == []
 
     prod_atoms =
       atoms(compile_as(verify_source(), RsolvHost.Roles.Verify, VerifyProdKeysProbe, :prod))
