@@ -626,6 +626,25 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
       refute Enum.any?(calls, &match?(["run", "-d", "--name", @side <> "green-build" | _], &1))
     end
 
+    for {step, matcher} <- [
+          {"test_path",
+           quote(
+             do: fn {"docker", ["inspect", "--format", "{{json .Config.Env}}", _], _} -> true end
+           )},
+          {"Sidecar.start", quote(do: fn {"docker", ["create" | _], _} -> true end)}
+        ] do
+      test "a raise in #{step} still removes TEST and the named sidecar", context do
+        sandbox(context, [{unquote(matcher), fn _call -> raise "boom" end}])
+
+        assert_raise RuntimeError, "boom", fn -> run_verify(context, plan_v3()) end
+
+        assert Enum.any?(
+                 docker_calls(),
+                 &(&1 == ["rm", "-f", "-v", sidecar_name("red"), test_id("red")])
+               )
+      end
+    end
+
     test "TEST's PATH it can't read exactly is a sandbox error, torn down", context do
       sandbox(context, [
         {fn {"docker", ["inspect", "--format", "{{json .Config.Env}}", _], _} -> true end,
