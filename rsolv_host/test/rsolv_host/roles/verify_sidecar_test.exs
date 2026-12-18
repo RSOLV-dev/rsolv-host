@@ -157,15 +157,15 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
           Req.Test.json(conn, Map.put(token(), :base_sha, context.base))
 
         {method, "/api/v1/runs/" <> @run <> "/issues/7/" <> name} ->
-          {status, json} = answers[name]
-          {body, conn} = if method == "POST", do: body(conn), else: {nil, conn}
-          send(test, {:request, name, body})
-
-          conn
-          |> Plug.Conn.put_status(status)
-          |> Req.Test.json(json)
+          answer(conn, method, name, answers[name], test)
       end
     end)
+  end
+
+  defp answer(conn, method, name, {status, json}, test) do
+    {body, conn} = if method == "POST", do: body(conn), else: {nil, conn}
+    send(test, {:request, name, body})
+    conn |> Plug.Conn.put_status(status) |> Req.Test.json(json)
   end
 
   defp report(status) do

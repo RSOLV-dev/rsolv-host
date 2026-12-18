@@ -30,6 +30,18 @@ defmodule RsolvHost.Roles.Verify do
      one with the plan's `env`. Docker must confirm it gone before its
      directories are removed and before anything later starts.
 
+  Sidecars (RFC-151 §2.4). A plan with `services` runs only on a runner
+  `RsolvHost.SidecarHost` admits (else exit 2, nothing posted), and each
+  service's pinned image is pulled and checked before RED's BUILD. In each
+  side, once TEST has started, a fresh sidecar is made in TEST's network
+  namespace (`RsolvHost.Sidecar`), checked, waited for and its evidence
+  captured, all before TEST's first exec; every TEST exec then also gets the
+  host-derived env (`RsolvHost.Sidecar.test_env/2`), and is followed by a
+  daemon-side check that TEST and its sidecars still run. A death there is
+  `sandbox_died_<side>`, never the side's result. TEST's teardown removes and
+  confirms the sidecars with it; the judged body carries each side's
+  `sidecar_evidence`.
+
   The host never builds a command, never runs git in a tree a sandbox has
   mounted, and never walks one: it copies BUILD's tree for TEST without
   looking inside, opens only the overlay's own targets, each no-follow and
@@ -72,7 +84,7 @@ defmodule RsolvHost.Roles.Verify do
   budget) is a verify error a new attempt may retry (exit 4).
   """
 
-  alias RsolvCore.{BaseFacts, VerifyPlan}
+  alias RsolvCore.{BaseFacts, Sidecars, VerifyPlan}
 
   alias RsolvHost.{
     ActionsLog,
@@ -85,6 +97,8 @@ defmodule RsolvHost.Roles.Verify do
     Relay,
     Runtimes,
     Sandbox,
+    Sidecar,
+    SidecarHost,
     TokenKeeper,
     Workspace
   }
@@ -160,8 +174,10 @@ defmodule RsolvHost.Roles.Verify do
   `RsolvHost.Sandbox.start/1`), `:budget_ms`, the role's deadline: every
   platform request, retries and their waits included, ends by it
   (`RsolvHost.Http.deadline/3`), or the role ends `session_timeout`; and, for
-  tests, `:disk_poll_ms`, `:disk_allowance_bytes` and `:observe`, called with a side's directories
-  once its BUILD is copied for TEST and before the BUILD's are removed.
+  tests, `:disk_poll_ms`, `:disk_allowance_bytes`, `:meminfo` (passed to
+  `RsolvHost.SidecarHost.check/3`) and `:observe`, called with a side's
+  directories once its BUILD is copied for TEST and before the BUILD's are
+  removed.
   """
   @spec run(map(), map(), keyword()) :: Outcome.result()
   def run(%{issue: issue}, env, deps \\ []) do
@@ -289,13 +305,59 @@ defmodule RsolvHost.Roles.Verify do
   end
 
   defp prove(ctx, plan, images) do
-    trap = Sandbox.trap_sigterm(ctx.labels)
+    with {:ok, ctx} <- sidecar_images(ctx, plan) do
+      trap = Sandbox.trap_sigterm(ctx.labels)
 
-    try do
-      Sandbox.remove_stale(ctx.labels)
-      ctx |> Map.put(:created, created(trap)) |> sides(plan, images)
-    after
-      Sandbox.untrap_sigterm(trap)
+      try do
+        Sandbox.remove_stale(ctx.labels)
+        ctx |> Map.put(:created, created(trap)) |> sides(plan, images)
+      after
+        Sandbox.untrap_sigterm(trap)
+        peak_rss(ctx, plan)
+      end
+    end
+  end
+
+  # §2.5, then §2.3: the runner must admit sidecars, and each image is pulled
+  # and checked before RED's BUILD, so its disk lands before any baseline. A
+  # refused runner is configuration, posted nowhere; a failed pull the sandbox's.
+  defp sidecar_images(ctx, %{services: []}), do: {:ok, ctx}
+
+  defp sidecar_images(ctx, plan) do
+    exec = RsolvHost.exec()
+
+    with {:ok, arch} <- SidecarHost.check(ctx.env, exec, Keyword.take(ctx.deps, [:meminfo])),
+         :ok <- pull(plan.services, arch, exec) do
+      {:ok, Map.put(ctx, :arch, arch)}
+    else
+      {:error, {:sidecar_host_unsupported, _why}} = refused -> refused
+      {:error, reason} -> report(ctx, plan, %{"error" => "sandbox"}, reason)
+    end
+  end
+
+  defp pull(services, arch, exec) do
+    Enum.reduce_while(services, :ok, fn svc, :ok ->
+      case Sidecar.pull(entry(svc), arch, exec) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  # The pin table's entry; `VerifyPlan.decode/1` admitted only pinned services,
+  # and `Sidecar` refuses anything else (`:error` included) as `{:sidecar, :image}`.
+  defp entry(%{kind: kind, major: major}) do
+    with {:ok, entry} <- Sidecars.fetch(kind, major), do: entry
+  end
+
+  # G1(a): the released binary's peak memory, for the job log only.
+  defp peak_rss(_ctx, %{services: []}), do: :ok
+
+  defp peak_rss(ctx, _plan) do
+    with {:ok, status} <- File.read("/proc/self/status"),
+         [kb] <- Regex.run(~r/^VmHWM:\s+(\d+) kB$/m, status, capture: :all_but_first) do
+      mib = div(String.to_integer(kb), 1024)
+      ActionsLog.notice("RSOLV", "rsolv-host peak RSS: #{mib} MiB", ctx.io)
     end
   end
 
@@ -303,14 +365,21 @@ defmodule RsolvHost.Roles.Verify do
     {:ok, red_entries} = VerifyPlan.red(plan.change_set, plan.red_paths)
     red_deadline = now() + div(ctx.stages - now(), 2)
 
-    with {:ok, red, red_built} <- side(ctx, plan, {red_entries, images}, "red", red_deadline),
-         {:ok, green, green_built} <-
+    with {:ok, red, red_built, red_sidecars} <-
+           side(ctx, plan, {red_entries, images}, "red", red_deadline),
+         {:ok, green, green_built, green_sidecars} <-
            side(ctx, plan, {plan.change_set, images}, "green", ctx.stages) do
       body = %{
         "red" => red,
         "green" => green,
         "build_evidence" => %{"red" => red_built, "green" => green_built}
       }
+
+      body =
+        if plan.services == [],
+          do: body,
+          else:
+            Map.put(body, "sidecar_evidence", %{"red" => red_sidecars, "green" => green_sidecars})
 
       report(ctx, plan, body, :judged)
     else
@@ -335,8 +404,8 @@ defmodule RsolvHost.Roles.Verify do
     }
 
     with {:ok, evidence} <- build(ctx, plan, side, dirs, deadline),
-         {:ok, result} <- test(ctx, plan, overlay, side, dirs, deadline),
-         do: {:ok, result, evidence}
+         {:ok, result, sidecars} <- test(ctx, plan, overlay, side, dirs, deadline),
+         do: {:ok, result, evidence, sidecars}
   end
 
   # BUILD (B1): a pristine copy of the checkout and a new HOME, online for
@@ -408,16 +477,20 @@ defmodule RsolvHost.Roles.Verify do
   end
 
   # TEST (B4-B7): the overlay, then an offline sandbox with a read-only root,
-  # running only `test_prepare`, `test` and the report, with the plan's env.
+  # and its sidecars (§2.4), running only `test_prepare`, `test` and the
+  # report, with the plan's env and the sidecars'. With sidecars, every TEST
+  # exec is followed by `Sidecar.after_exec/1` (`checked/3`).
   defp test(ctx, plan, {entries, images}, side, dirs, deadline) do
     case Copies.write_images(dirs.test, entries, images, ctx.base_bytes) do
       :ok ->
         ctx
         |> start(dirs.name <> "-test", dirs.test, dirs.test_home, deadline,
           egress: :none,
-          read_only: true
+          read_only: true,
+          services: plan.services
         )
-        |> contained(ctx, &test_steps(ctx, &1, plan, side, deadline))
+        |> with_sidecars(ctx, plan, deadline)
+        |> contained(ctx, &test_steps(ctx, &1, &2, plan, side, deadline))
         |> tested(ctx, side, dirs)
 
       {:error, {:unsafe_path, _path}} ->
@@ -437,6 +510,49 @@ defmodule RsolvHost.Roles.Verify do
   defp tested({failed, :not_started}, ctx, _side, dirs) do
     remove(ctx, [dirs.test, dirs.test_home])
     failed
+  end
+
+  # Each service's sidecar, in TEST's namespace, named as `Sandbox.start/1`
+  # recorded it, so its ID (or, with none, its name) reaches teardown.
+  defp with_sidecars({:ok, sbx}, ctx, plan, deadline) do
+    Enum.reduce_while(plan.services, {:ok, sbx, %{env: %{}, evidence: []}}, fn svc,
+                                                                               {:ok, sbx, acc} ->
+      case sidecar(ctx, sbx, svc, deadline) do
+        {:ok, sbx, env, evidence} ->
+          {:cont,
+           {:ok, sbx, %{env: Map.merge(acc.env, env), evidence: acc.evidence ++ [evidence]}}}
+
+        {:error, sbx, reason} ->
+          {:halt, {:sidecar_failed, sbx, reason}}
+      end
+    end)
+  end
+
+  defp with_sidecars(not_started, _ctx, _plan, _deadline), do: not_started
+
+  defp sidecar(ctx, sbx, svc, deadline) do
+    name = Sandbox.sidecar_name(sbx, svc)
+
+    with {:ok, path} <- Sidecar.test_path(sbx.exec, sbx.ids.sandbox),
+         {:ok, id, evidence} <-
+           Sidecar.start(svc, %{
+             exec: sbx.exec,
+             entry: entry(svc),
+             name: name,
+             test_id: sbx.ids.sandbox,
+             labels: ctx.labels,
+             arch: ctx.arch,
+             created: ctx.created,
+             deadline: deadline
+           }) do
+      {:ok, Sandbox.record_sidecar(sbx, name, id), Sidecar.test_env(svc, path), evidence}
+    else
+      {:error, reason, id_or_name} ->
+        {:error, Sandbox.record_sidecar(sbx, name, id_or_name), reason}
+
+      {:error, reason} ->
+        {:error, sbx, reason}
+    end
   end
 
   defp start(ctx, name, copy, home, deadline, opts) do
@@ -464,6 +580,13 @@ defmodule RsolvHost.Roles.Verify do
 
     {result, Sandbox.stop_confirmed(sbx, ctx.io, ctx.deadline)}
   end
+
+  defp contained({:ok, sbx, sidecars}, ctx, fun),
+    do: contained({:ok, sbx}, ctx, &fun.(&1, sidecars))
+
+  # TEST and whatever of its sidecar was made are removed, and must be confirmed gone.
+  defp contained({:sidecar_failed, sbx, reason}, ctx, _fun),
+    do: {{:verify_error, "sandbox", reason}, Sandbox.stop_confirmed(sbx, ctx.io, ctx.deadline)}
 
   # A sandbox that didn't start: `:not_started` once Docker confirmed nothing
   # it made is left (`confirm: true`), else unconfirmed.
@@ -566,6 +689,14 @@ defmodule RsolvHost.Roles.Verify do
 
   # A new disk baseline for TEST, then `test_prepare` (each step its own
   # exec; its output is only logged) and the test, each under the watchdog.
+  defp test_steps(ctx, sbx, sidecars, plan, side, deadline) do
+    plan = %{plan | env: Map.merge(plan.env, sidecars.env)}
+    ctx = if plan.services == [], do: ctx, else: Map.put(ctx, :test_side, side)
+
+    with {:ok, result} <- test_steps(ctx, sbx, plan, side, deadline),
+         do: {:ok, result, sidecars.evidence}
+  end
+
   defp test_steps(ctx, sbx, plan, side, deadline) do
     failed = {:verify_error, "prepare_failed_" <> side, :verify_error}
     used = Sandbox.disk_used(sbx)
@@ -615,7 +746,10 @@ defmodule RsolvHost.Roles.Verify do
   defp run_steps(ctx, sbx, argvs, deadline, failed, env \\ %{}) do
     argvs
     |> Enum.reduce_while({:ok, []}, fn argv, {:ok, outputs} ->
-      case timed(sbx, argv, deadline, @step_max_bytes, env) do
+      case sbx |> timed(argv, deadline, @step_max_bytes, env) |> checked(ctx, sbx) do
+        {:verify_error, _kind, _reason} = died_or_unchecked ->
+          {:halt, died_or_unchecked}
+
         {:ok, 0, output} ->
           log(ctx, output)
           {:cont, {:ok, [kept(output) | outputs]}}
@@ -651,17 +785,22 @@ defmodule RsolvHost.Roles.Verify do
   end
 
   defp run_test(ctx, sbx, plan, deadline) do
-    case timed(
-           sbx,
-           plan.test,
-           min(now() + plan.test_timeout_s * 1_000, deadline),
-           @test_max_bytes,
-           plan.env
-         ) do
+    sbx
+    |> timed(
+      plan.test,
+      min(now() + plan.test_timeout_s * 1_000, deadline),
+      @test_max_bytes,
+      plan.env
+    )
+    |> checked(ctx, sbx)
+    |> case do
+      {:verify_error, _kind, _reason} = died_or_unchecked ->
+        died_or_unchecked
+
       {:ok, status, output} ->
         log(ctx, output)
 
-        with {:ok, report} <- report_bytes(sbx, plan, output, deadline),
+        with {:ok, report} <- report_bytes(ctx, sbx, plan, output, deadline),
              do: {:ok, side_result(status, false, report)}
 
       {:timed_out, status} ->
@@ -697,22 +836,48 @@ defmodule RsolvHost.Roles.Verify do
     end
   end
 
+  # §2.4 step 6, after every exec in a TEST with sidecars and before its
+  # result means anything: a TEST or sidecar that died is the sandbox's,
+  # never the side's result; an inspect Docker can't answer exactly, too.
+  # A step the deadline never started ran nothing to check.
+  defp checked({:error, :deadline} = never_ran, _ctx, _sbx), do: never_ran
+
+  defp checked(result, %{test_side: side}, sbx) do
+    case Sidecar.after_exec(%{
+           exec: sbx.exec,
+           test_id: sbx.ids.sandbox,
+           sidecar_ids: Sandbox.sidecar_ids(sbx)
+         }) do
+      :ok -> result
+      {:died, why} -> {:verify_error, "sandbox_died_" <> side, why}
+      {:error, reason} -> {:verify_error, "sandbox", reason}
+    end
+  end
+
+  defp checked(result, _ctx, _sbx), do: result
+
   defp timed_out({:ok, %{status: status}}, true) when status in @timeout_statuses,
     do: {:timed_out, status}
 
   defp timed_out({:ok, %{status: status, output: output}}, _late), do: {:ok, status, output}
   defp timed_out(error, _late), do: error
 
-  defp report_bytes(_sbx, %{report: %{argv: nil}}, output, _deadline)
+  defp report_bytes(_ctx, _sbx, %{report: %{argv: nil}}, output, _deadline)
        when byte_size(output) <= @report_max_bytes,
        do: {:ok, output}
 
-  defp report_bytes(_sbx, %{report: %{argv: nil}}, _output, _deadline), do: {:ok, ""}
+  defp report_bytes(_ctx, _sbx, %{report: %{argv: nil}}, _output, _deadline), do: {:ok, ""}
 
   # A report that's missing, late or too large goes up empty; Docker failing
   # to read it is the sandbox's failure.
-  defp report_bytes(sbx, %{report: %{argv: argv}} = plan, _output, deadline) do
-    case timed(sbx, argv, min(now() + @report_timeout_ms, deadline), @report_max_bytes, plan.env) do
+  defp report_bytes(ctx, sbx, %{report: %{argv: argv}} = plan, _output, deadline) do
+    sbx
+    |> timed(argv, min(now() + @report_timeout_ms, deadline), @report_max_bytes, plan.env)
+    |> checked(ctx, sbx)
+    |> case do
+      {:verify_error, _kind, _reason} = died_or_unchecked ->
+        died_or_unchecked
+
       {:ok, 0, bytes} ->
         {:ok, bytes}
 

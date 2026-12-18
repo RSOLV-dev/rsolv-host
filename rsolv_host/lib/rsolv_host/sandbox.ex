@@ -890,23 +890,19 @@ defmodule RsolvHost.Sandbox do
   calling process, so it can't act on a sandbox vanishing (post a verify
   error), removes those IDs, then the containers and networks that carry all
   of `labels` (`labels/2`'s, whose `rsolv.instance` only this VM's carry):
-  Docker may have made one whose ID the VM hadn't yet recorded. It halts with
-  exit code 4. Undo it with `untrap_sigterm/1`.
+  Docker may have made one whose ID the VM hadn't yet recorded. Containers
+  go with their anonymous volumes (`rm -f -v`). It halts with exit code 4. Undo it with `untrap_sigterm/1`.
   """
   @spec trap_sigterm(%{String.t() => String.t()}, module()) ::
           {:ok, %{id: term(), created: pid()}} | {:error, term()}
   def trap_sigterm(labels, exec \\ RsolvHost.exec()) do
     caller = self()
     {:ok, created} = Agent.start_link(fn -> [] end)
-    filters = filters(labels, ~w(rsolv.repo rsolv.run rsolv.issue rsolv.attempt rsolv.instance))
 
     trapped =
       System.trap_signal(:sigterm, fn ->
         suspend(caller)
-        ids = Agent.get(created, & &1)
-        remove(exec, ["rm", "-f"], for({kind, id} <- ids, kind != :network, do: id))
-        remove(exec, ["network", "rm"], for({:network, id} <- ids, do: id))
-        remove_listed(exec, filters, &ids/1)
+        sweep(exec, Agent.get(created, & &1), labels)
         System.halt(4)
       end)
 
@@ -918,6 +914,22 @@ defmodule RsolvHost.Sandbox do
         Agent.stop(created)
         error
     end
+  end
+
+  @doc false
+  # The trap's removals, before it halts: the recorded containers (oldest
+  # last), their networks, then whatever carries all of `labels`. Every rm
+  # takes -v, so a killed sidecar leaves no anonymous volume.
+  @spec sweep(module(), [{atom(), String.t()}], %{String.t() => String.t()}) :: :ok
+  def sweep(exec, created, labels) do
+    remove(exec, ["rm", "-f", "-v"], for({kind, id} <- created, kind != :network, do: id))
+    remove(exec, ["network", "rm"], for({:network, id} <- created, do: id))
+
+    remove_listed(
+      exec,
+      filters(labels, ~w(rsolv.repo rsolv.run rsolv.issue rsolv.attempt rsolv.instance)),
+      &ids/1
+    )
   end
 
   @doc "Undoes `trap_sigterm/2`."
@@ -970,9 +982,9 @@ defmodule RsolvHost.Sandbox do
   end
 
   @doc """
-  Removes, by ID, the containers and then the networks an earlier attempt of
-  the same job left: those whose `rsolv.repo`, `rsolv.run` and `rsolv.issue`
-  labels equal `labels`' and whose `rsolv.attempt` is lower. A sibling job (another
+  Removes, by ID, the containers (with their anonymous volumes) and then the
+  networks an earlier attempt of the same job left: those whose `rsolv.repo`,
+  `rsolv.run` and `rsolv.issue` labels equal `labels`' and whose `rsolv.attempt` is lower. A sibling job (another
   issue of the run, or another repository's run with the same ID) is never
   touched. Best effort.
   """
@@ -995,7 +1007,10 @@ defmodule RsolvHost.Sandbox do
   defp remove_listed(exec, filters, select) do
     format = "{{.ID}}\t{{.Label \"rsolv.attempt\"}}"
 
-    for {list, command} <- [{["ps", "-a"], ["rm", "-f"]}, {["network", "ls"], ["network", "rm"]}],
+    for {list, command} <- [
+          {["ps", "-a"], ["rm", "-f", "-v"]},
+          {["network", "ls"], ["network", "rm"]}
+        ],
         {:ok, %{status: 0, output: output}} <-
           [
             exec.run("docker", list ++ filters ++ ["--format", format],

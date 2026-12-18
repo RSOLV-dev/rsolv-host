@@ -141,6 +141,9 @@ defmodule RsolvHost.Outcome do
              reason in [:too_many_issues, :malformed_patch],
       do: :sandbox
 
+  def classify({:sidecar_host_unsupported, _why}), do: :configuration
+  def classify({:sidecar, _why}), do: :sandbox
+  def classify({:test, _why}), do: :sandbox
   def classify({:sandbox_setup, _step}), do: :sandbox
   def classify({:sandbox, _reason}), do: :sandbox
   def classify(_unexpected), do: :host_bug
@@ -255,6 +258,10 @@ defmodule RsolvHost.Outcome do
     do:
       "This rsolv-host refused the RSOLV platform's verify plan and ran nothing. Update to the current RSOLV workflow release; if this repeats, contact RSOLV support."
 
+  defp message({:sidecar_host_unsupported, why}, _class),
+    do:
+      "This fix's tests need a database service, which RSOLV runs only on a GitHub-hosted runner with a current Docker engine and runc, Docker's default seccomp profile, cgroup v2 and enough memory. This runner failed the `#{host_fact(why)}` check, so nothing ran. Run the verify workflow on a GitHub-hosted runner."
+
   defp message(:build_evidence_refused, _class),
     do:
       "RSOLV couldn't validate the build evidence (the packages each of this run's two builds installed), so it judged nothing; nothing will be published. If this repeats, contact RSOLV support."
@@ -310,6 +317,18 @@ defmodule RsolvHost.Outcome do
     do:
       "Docker didn't answer a verify step in time, so nothing was judged. Check Docker on this runner, then re-run the issue's workflow."
 
+  defp message({:sidecar, why}, :sandbox),
+    do:
+      "The verify database service failed (#{kind(why)}), so nothing was judged. Re-run the issue's workflow."
+
+  defp message({:test, :oom_killed}, :sandbox),
+    do:
+      "A verify TEST sandbox ran out of memory, so nothing was judged. Re-run the issue's workflow; if this repeats, the project's tests need more memory than RSOLV gives them."
+
+  defp message({:test, _died}, :sandbox),
+    do:
+      "A verify TEST sandbox stopped while its tests ran, so nothing was judged. Re-run the issue's workflow."
+
   defp message({:sandbox, :enoent}, :sandbox),
     do: "Docker is not available on this runner (no `docker` on PATH)."
 
@@ -355,6 +374,16 @@ defmodule RsolvHost.Outcome do
 
   defp report_bug,
     do: "Please open an issue on RSOLV-dev/rsolv-host with this workflow run's URL."
+
+  # Only the name of the failed check, from a closed list: a fact's value
+  # (a version, a profile path) is never echoed.
+  @host_facts ~w(runner_environment arch engine runc seccomp cgroup memory)
+  defp host_fact(why) when is_binary(why) do
+    fact = why |> String.split(":", parts: 2) |> hd()
+    if fact in @host_facts, do: fact, else: "engine"
+  end
+
+  defp host_fact(_why), do: "engine"
 
   # Only host-defined atoms name a reason; wire input never becomes an atom.
   defp kind(reason) when is_atom(reason), do: Atom.to_string(reason)
