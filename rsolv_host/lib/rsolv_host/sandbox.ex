@@ -12,7 +12,10 @@ defmodule RsolvHost.Sandbox do
   network at all. With `read_only: true` (verify's TEST phase) its root
   filesystem is read-only: it can write only its copy, its HOME, the `/tmp`
   tmpfs and a 64 MiB `/dev/shm`. Setup fails closed: if any step fails,
-  everything is removed and nothing runs unfiltered.
+  everything is removed and nothing runs unfiltered. With sidecars (RFC-151),
+  TEST runs at the D5 budget with private IPC and shares its network
+  namespace with them, and teardown removes every one, with its anonymous
+  volumes, and confirms each gone.
   """
 
   alias RsolvHost.{ActionsLog, Egress, Frame, Workspace}
@@ -29,6 +32,7 @@ defmodule RsolvHost.Sandbox do
     :home,
     labels: %{},
     ids: %{},
+    sidecars: %{},
     dirs: [],
     egress: :proxy
   ]
@@ -45,6 +49,7 @@ defmodule RsolvHost.Sandbox do
           home: Path.t() | nil,
           labels: %{String.t() => String.t()},
           ids: %{optional(:sandbox | :proxy | :network) => String.t()},
+          sidecars: %{String.t() => String.t() | nil},
           dirs: [Path.t()],
           egress: :proxy | :none
         }
@@ -57,6 +62,18 @@ defmodule RsolvHost.Sandbox do
   @tmp "/tmp:exec,size=1g"
   # RFC-151 D5: TEST's memory when a sidecar shares its namespace.
   @sidecar_test_memory_mib 3584
+  @sidecar_limits [
+    "--memory",
+    "#{@sidecar_test_memory_mib}m",
+    "--memory-swap",
+    "#{@sidecar_test_memory_mib}m",
+    "--cpus",
+    "2",
+    "--ipc",
+    "private",
+    "--oom-score-adj",
+    "1000"
+  ]
   # Docker keeps no log of a container's stdout: the host reads only exec
   # output, under its caps, and a json-file log (which a sandbox can write
   # through /proc/1/fd/1) is on the runner's disk, unrotated and unmeasured.
@@ -70,17 +87,27 @@ defmodule RsolvHost.Sandbox do
   @pull_timeout_ms 900_000
   @kill_after_s "10"
   @host_grace_ms 30_000
+  # RsolvCore.VerifyPlan's grammars, checked again at this sink.
+  @alias ~r/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
+  @kind ~r/\A[a-z_][a-z0-9_]{0,62}\z/
   # owner/name, as GitHub allows them: label values never carry more.
   @repository ~r/\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}\z/
 
   @doc """
   The `docker run` argv for the sandbox. `opts` has `:name`, `:network`,
   `:copy_dir`, `:home_dir`, `:uid`, `:gid`, `:proxy_ip`, `:image` and
-  optionally `:egress`, `:labels` (label => value) and `:read_only`.
+  optionally `:egress`, `:labels` (label => value), `:read_only` and
+  `:services` (the plan's, RFC-151: any makes TEST's limits D5's and maps
+  each alias to its loopback). Services with a network, or off
+  `RsolvCore.VerifyPlan`'s grammar, raise `ArgumentError`; `start/1` refuses
+  them first, as `{:sandbox_setup, :services_egress | :services}`.
   """
   @spec run_args(map()) :: [String.t()]
   def run_args(opts) do
     egress = Map.get(opts, :egress, :proxy)
+
+    with {:error, {:sandbox_setup, why}} <- services(Map.get(opts, :services, []), egress),
+         do: raise(ArgumentError, "services refused: #{why}")
 
     [
       "run",
@@ -104,16 +131,57 @@ defmodule RsolvHost.Sandbox do
       ] ++
       ["--pids-limit", "4096", "--tmpfs", @tmp] ++
       read_only(Map.get(opts, :read_only, false)) ++
-      @limits ++
+      limits(opts) ++
       ["-e", "LANG=C.UTF-8", "-e", "CI=true", "-e", "HOME=/opt/home"] ++
       proxy_env(egress, opts.proxy_ip) ++
       ["-v", opts.copy_dir <> ":/work", "-v", opts.home_dir <> ":/opt/home", "-w", "/work"] ++
       ["--entrypoint", "sleep", opts.image, "86400"]
   end
 
+  @doc """
+  The name of TEST's sidecar for `svc`: `<TEST's name>-svc-<kind>`. `start/1`
+  records one per service; until `record_sidecar/3` gives it an ID, teardown
+  removes and confirms it by this name, so a sidecar whose `docker create`
+  answered no ID is never left behind.
+  """
+  @spec sidecar_name(t(), %{kind: String.t()}) :: String.t()
+  def sidecar_name(sbx, %{kind: kind}), do: sbx.container <> "-svc-" <> kind
+
+  @doc """
+  Records `answer` as the ID of the sidecar `start/1` named `name`, when it is
+  a container ID (64 lowercase hex). Anything else, such as the name itself
+  from `RsolvHost.Sidecar.start/2`, or a name it didn't make, changes nothing:
+  teardown then goes by the name.
+  """
+  @spec record_sidecar(t(), String.t(), term()) :: t()
+  def record_sidecar(%__MODULE__{sidecars: sidecars} = sbx, name, answer)
+      when is_map_key(sidecars, name) and is_binary(answer) do
+    if answer =~ ~r/\A[0-9a-f]{64}\z/,
+      do: %{sbx | sidecars: Map.put(sidecars, name, answer)},
+      else: sbx
+  end
+
+  def record_sidecar(sbx, _name, _answer), do: sbx
+
+  @doc "The sidecar IDs recorded so far (for `RsolvHost.Sidecar.after_exec/1`), in name order."
+  @spec sidecar_ids(t()) :: [String.t()]
+  def sidecar_ids(sbx), do: for({_name, id} <- Enum.sort(sbx.sidecars), id, do: id)
+
   @doc "TEST's memory limit, in MiB, on a sidecar plan (RFC-151 D5)."
   @spec sidecar_test_memory_mib() :: pos_integer()
   def sidecar_test_memory_mib, do: @sidecar_test_memory_mib
+
+  defp limits(%{services: [_ | _] = services}),
+    do:
+      @sidecar_limits ++
+        for(
+          %{aliases: aliases} <- services,
+          a <- Enum.sort(aliases),
+          arg <- ["--add-host", a <> ":127.0.0.1"],
+          do: arg
+        )
+
+  defp limits(_opts), do: @limits
 
   defp labels(labels),
     do: for({key, value} <- Enum.sort(labels), arg <- ["--label", key <> "=" <> value], do: arg)
@@ -150,7 +218,7 @@ defmodule RsolvHost.Sandbox do
   ID as it's made), `:deadline` (monotonic milliseconds: no setup step
   runs past it, and one it stops is `:session_timeout`), `:home_dir` (a HOME
   from `make_home/2` to mount, which the sandbox then neither makes nor
-  removes; by default it makes its own), `:read_only` (`run_args/1`) and
+  removes; by default it makes its own), `:read_only` and `:services` (`run_args/1`) and
   `:confirm` (a failed setup is `{:sandbox, :teardown}` unless Docker then
   confirms nothing by the sandbox's or proxy's name is left). It removes
   them by those IDs, never by name.
@@ -171,7 +239,10 @@ defmodule RsolvHost.Sandbox do
     rsolv = Path.join(Keyword.fetch!(opts, :runner_temp), "rsolv")
     name = Keyword.fetch!(opts, :name)
 
+    services = Keyword.get(opts, :services, [])
+
     with :ok <- pinned(image),
+         :ok <- services(services, egress),
          {:ok, home, owned} <- start_home(opts) do
       sbx = %__MODULE__{
         dirs: owned ++ [Path.join(rsolv, "proxy-" <> name)],
@@ -187,7 +258,7 @@ defmodule RsolvHost.Sandbox do
         egress: egress
       }
 
-      start(sbx, image, opts)
+      start(%{sbx | sidecars: Map.new(services, &{sidecar_name(sbx, &1), nil})}, image, opts)
     end
   end
 
@@ -218,7 +289,8 @@ defmodule RsolvHost.Sandbox do
           image: image,
           egress: sbx.egress,
           labels: sbx.labels,
-          read_only: Keyword.get(opts, :read_only, false)
+          read_only: Keyword.get(opts, :read_only, false),
+          services: Keyword.get(opts, :services, [])
         }),
         @pull_timeout_ms
       )
@@ -275,6 +347,26 @@ defmodule RsolvHost.Sandbox do
         {:error, :sandbox_image_unpinned}
     end
   end
+
+  # A sidecar joins TEST's network namespace: with the proxy's network it would
+  # have the proxy's route. Aliases become --add-host values, kinds container names.
+  defp services([], _egress), do: :ok
+
+  defp services(_services, egress) when egress != :none,
+    do: {:error, {:sandbox_setup, :services_egress}}
+
+  defp services(services, :none) do
+    if Enum.all?(services, &service?/1),
+      do: :ok,
+      else: {:error, {:sandbox_setup, :services}}
+  end
+
+  defp service?(%{kind: kind, aliases: aliases}) when is_binary(kind) and is_list(aliases) do
+    kind =~ @kind and Enum.uniq(aliases) == aliases and
+      Enum.all?(aliases, &(is_binary(&1) and &1 =~ @alias))
+  end
+
+  defp service?(_service), do: false
 
   # A HOME it was given is mounted, never removed; otherwise it makes one,
   # which `stop/2` removes. One already there is a setup failure, and stays.
@@ -640,8 +732,8 @@ defmodule RsolvHost.Sandbox do
     do: step(sbx, :network_disconnect, ["network", "disconnect", sbx.network, sbx.container])
 
   @doc """
-  Removes the sandbox, its proxy and its network, by the IDs Docker gave
-  them, then, once Docker has removed the containers (`:ok`), the HOME and
+  Removes the sandbox's sidecars (first, with `-v`), the sandbox, its proxy
+  and its network, by the IDs Docker gave them, then, once Docker has removed the containers (`:ok`), the HOME and
   proxy directories it made (`RsolvHost.Workspace.remove/1`; one it can't
   remove is a `::warning::` on `io`). Always safe to call.
   """
@@ -650,8 +742,7 @@ defmodule RsolvHost.Sandbox do
   def stop(nil, _io), do: :ok
 
   def stop(sbx, io) do
-    removed =
-      remove(sbx.exec, ["rm", "-f"], Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1])))
+    removed = remove_all(sbx, @setup_timeout_ms)
 
     remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]))
 
@@ -662,9 +753,11 @@ defmodule RsolvHost.Sandbox do
   end
 
   @doc """
-  `stop/2`, confirmed (RFC-150 §5, B2 and B7): `docker rm -f` of the sandbox
-  and its proxy must exit 0, and then `docker inspect` of each must answer
-  that there's no such container. Only then does it remove the network and
+  `stop/2`, confirmed (RFC-150 §5, B2 and B7): one `docker rm -f` of the
+  sandbox's sidecars (each by its recorded ID, else by name), the sandbox and
+  its proxy must exit 0 (or answer only "No such container" for sidecar names),
+  then `docker inspect` of each must answer that there's no such container,
+  and `docker network rm` of its network must exit 0. Only then does it remove
   the directories the sandbox made, and answer `:ok`. A failure, a timeout,
   any other answer, or a sandbox whose container ID was never recorded, is
   `:error`, and every directory stays: something may still be running in
@@ -676,20 +769,68 @@ defmodule RsolvHost.Sandbox do
   def stop_confirmed(nil, _io, _deadline), do: :ok
 
   def stop_confirmed(%__MODULE__{ids: %{sandbox: _}} = sbx, io, deadline) do
-    ids = Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
     # 60 s per call, or what's left before the deadline.
     limit = fn -> @setup_timeout_ms |> within(deadline) |> elem(0) end
 
-    with :ok <- remove(sbx.exec, ["rm", "-f"], ids, limit.()),
-         true <- Enum.all?(ids, &gone?(sbx.exec, &1, limit.())) do
-      remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]), limit.())
+    gone =
+      remove_all(sbx, limit.()) == :ok and
+        Enum.all?(containers(sbx), &gone?(sbx.exec, &1, limit.()))
+
+    # Attempted whatever came before: a network left behind is a failed teardown too.
+    network = remove(sbx.exec, ["network", "rm"], List.wrap(sbx.ids[:network]), limit.())
+
+    if gone and network == :ok do
       Enum.each(sbx.dirs, &remove_dir(&1, io))
     else
-      _not_confirmed -> :error
+      :error
     end
   end
 
   def stop_confirmed(_unrecorded, _io, _deadline), do: :error
+
+  # One rm for every container, each named once: Docker's CLI removes an rm's
+  # arguments in parallel, and a container named twice (by ID and by name) is
+  # "already in progress". A sidecar goes by its recorded ID, else by name.
+  defp containers(sbx),
+    do:
+      for({name, id} <- Enum.sort(sbx.sidecars), do: id || name) ++
+        Enum.flat_map([:sandbox, :proxy], &List.wrap(sbx.ids[&1]))
+
+  # An engine may answer an `rm -f` of a name that's gone with an error. Exec
+  # merges stdout into stderr, so the answer also echoes each container it did
+  # remove. A failure whose every line is one of the containers passed, or
+  # exactly that error for a passed sidecar name with no recorded ID, and at
+  # least one such error, is no failure; `gone?/3` then confirms each.
+  defp remove_all(sbx, limit_ms) do
+    names = for {name, nil} <- sbx.sidecars, do: name
+    targets = containers(sbx)
+
+    case remove_answer(sbx.exec, rm(sbx), targets, limit_ms) do
+      :ok -> :ok
+      {:failed, output} -> only_gone(output, names, targets)
+    end
+  end
+
+  defp only_gone(output, names, targets) do
+    lines = String.split(output, "\n", trim: true)
+
+    if Enum.any?(lines, &no_such?(&1, names)) and
+         Enum.all?(lines, &(&1 in targets or no_such?(&1, names))),
+       do: :ok,
+       else: :error
+  end
+
+  defp no_such?(line, names) do
+    Enum.any?(names, fn name ->
+      line =~
+        ~r/\A(?:Error response from daemon|Error|error): No such container: #{Regex.escape(name)}\z/
+    end)
+  end
+
+  # A sidecar's VOLUME without its tmpfs would be an anonymous volume that
+  # outlives `rm -f`; without sidecars the call is host 0.2.2's.
+  defp rm(%{sidecars: sidecars}) when map_size(sidecars) == 0, do: ["rm", "-f"]
+  defp rm(_sbx), do: ["rm", "-f", "-v"]
 
   defp gone?(_exec, _id, 0), do: false
 
@@ -723,9 +864,20 @@ defmodule RsolvHost.Sandbox do
   defp remove(_exec, _command, _ids, 0), do: :error
 
   defp remove(exec, command, ids, limit_ms) do
+    case remove_answer(exec, command, ids, limit_ms) do
+      :ok -> :ok
+      {:failed, _output} -> :error
+    end
+  end
+
+  defp remove_answer(_exec, _command, [], _limit_ms), do: :ok
+  defp remove_answer(_exec, _command, _ids, 0), do: {:failed, ""}
+
+  defp remove_answer(exec, command, ids, limit_ms) do
     case exec.run("docker", command ++ ids, timeout_ms: limit_ms) do
       {:ok, %{status: 0}} -> :ok
-      _failed -> :error
+      {:ok, %{output: output}} when is_binary(output) -> {:failed, output}
+      _failed -> {:failed, ""}
     end
   end
 
