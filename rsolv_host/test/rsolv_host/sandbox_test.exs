@@ -1024,12 +1024,13 @@ defmodule RsolvHost.SandboxTest do
       check all(
               ids <- uniq_list_of(string(?a..?f, length: 64), max_length: 3),
               verdicts <- list_of(answers, length: length(ids)),
-              max_runs: 50
+              test_verdict <- answers,
+              max_runs: 100
             ) do
-        verdict = Map.new(Enum.zip(ids, verdicts))
+        verdict = Map.new([{test_id(), test_verdict} | Enum.zip(ids, verdicts)])
         sub = Path.join(dir, Base.encode16(:crypto.strong_rand_bytes(6)))
         File.mkdir_p!(sub)
-        expected = if Enum.all?(verdicts, &(&1 == :gone)), do: :ok, else: :error
+        expected = if Enum.all?(Map.values(verdict), &(&1 == :gone)), do: :ok, else: :error
 
         # One FakeExec script per process: each run gets its own.
         {result, rm} =
