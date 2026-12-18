@@ -4,8 +4,8 @@ defmodule RsolvHost.FakeExec do
   each call is recorded and answered by the first rule whose matcher returns
   true for `{executable, args, opts}` (a matcher whose clauses don't match is a
   miss). An unmatched `run/3` exits 0 with no output, except that `docker run
-  -d` and `docker network create` print an ID, as Docker does
-  (`docker_id/1` of the container's or network's name).
+  -d`, `docker create --name` and `docker network create` print an ID, as
+  Docker does (`docker_id/1` of the container's or network's name).
 
   State belongs to the test process (found through `$callers`), so tests using
   it stay `async: true`.
@@ -42,6 +42,7 @@ defmodule RsolvHost.FakeExec do
   def docker_id(name), do: :crypto.hash(:sha256, name) |> Base.encode16(case: :lower)
 
   defp created("docker", ["run", "-d", "--name", name | _]), do: docker_id(name) <> "\n"
+  defp created("docker", ["create", "--name", name | _]), do: docker_id(name) <> "\n"
   defp created("docker", ["network", "create" | args]), do: docker_id(List.last(args)) <> "\n"
   defp created(_executable, _args), do: ""
 
