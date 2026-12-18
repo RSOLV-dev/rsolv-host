@@ -110,6 +110,28 @@ defmodule RsolvHost.Sidecar do
     }
 
   @doc """
+  TEST's own PATH, for `test_env/2`: read daemon-side (`.Config.Env`, from the
+  pinned sandbox image) before TEST's first exec. Exactly one line, a JSON
+  list of strings, with exactly one `PATH=` entry whose value is non-empty and
+  holds no control character; anything else is `{:sandbox, :inspect}`.
+  """
+  @spec test_path(module(), String.t()) :: {:ok, String.t()} | {:error, {:sandbox, :inspect}}
+  def test_path(exec, test_id) do
+    args = ["inspect", "--format", "{{json .Config.Env}}", test_id]
+
+    with {:ok, %{status: 0, output: out}} <- exec.run("docker", args, timeout_ms: @call_ms),
+         {:ok, line} <- line(out),
+         {:ok, env} when is_list(env) <- JSON.decode(line),
+         true <- Enum.all?(env, &is_binary/1),
+         ["PATH=" <> path] <- Enum.filter(env, &String.starts_with?(&1, "PATH=")),
+         true <- path =~ ~r/\A[^\x00-\x1f\x7f]+\z/ do
+      {:ok, path}
+    else
+      _unreadable -> {:error, {:sandbox, :inspect}}
+    end
+  end
+
+  @doc """
   Pulls `entry`'s image for `arch` by digest, then requires `docker image
   inspect` to report exactly that architecture and that `image@digest` among
   its repo digests (§4.1). Called before RED's BUILD, so the pull's disk lands

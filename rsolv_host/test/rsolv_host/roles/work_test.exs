@@ -521,7 +521,7 @@ defmodule RsolvHost.Roles.WorkTest do
 
       assert [
                {"docker", ["ps", "-a" | _], _},
-               {"docker", ["rm", "-f", "aaa"], _},
+               {"docker", ["rm", "-f", "-v", "aaa"], _},
                {"docker", ["network", "ls" | _], _},
                {"docker", ["network", "rm", "nnn"], _},
                {"docker", ["network", "create" | _], _} | _

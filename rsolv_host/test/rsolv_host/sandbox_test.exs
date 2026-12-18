@@ -1376,12 +1376,8 @@ defmodule RsolvHost.SandboxTest do
   end
 
   describe "T10 BLOCKER (review #30): cleanup after a cancelled job removes anonymous volumes" do
-    # T10 must remove this skip and make it pass: a sidecar killed with its job
-    # would otherwise leave an anonymous volume on the runner. The SIGTERM
-    # trap's own `rm -f` of the recorded IDs (`trap_sigterm/2`) needs `-v` too;
-    # it runs only under a real SIGTERM, so T10 covers it with its trap test.
-    @tag :t10_blocker
-    @tag skip: "T10 BLOCKER: remove_listed/3 (remove_stale/2, the SIGTERM sweep) must rm -f -v"
+    # A sidecar killed with its job would otherwise leave an anonymous volume
+    # on the runner.
     test "remove_stale/2 removes what it lists with -v" do
       FakeExec.script([
         {fn {"docker", ["ps", "-a" | _], _} -> true end, ok("aaa\t1\n")},
@@ -1397,6 +1393,33 @@ defmodule RsolvHost.SandboxTest do
 
       assert Sandbox.remove_stale(labels, FakeExec) == :ok
       assert ["rm", "-f", "-v", "aaa"] in docker_args()
+    end
+
+    test "the SIGTERM trap's sweep removes the recorded containers and the listed ones with -v" do
+      FakeExec.script([
+        {fn {"docker", ["ps", "-a" | _], _} -> true end, ok("lll\t2\n")},
+        {fn {"docker", ["network", "ls" | _], _} -> true end, ok("nnn\t2\n")}
+      ])
+
+      labels = %{
+        "rsolv.repo" => "acme/app",
+        "rsolv.run" => "41",
+        "rsolv.issue" => "7",
+        "rsolv.attempt" => "2",
+        "rsolv.instance" => "0123456789abcdef"
+      }
+
+      created = [{:sidecar, "ccc"}, {:sandbox, "sss"}, {:network, "net"}]
+      assert Sandbox.sweep(FakeExec, created, labels) == :ok
+
+      assert docker_args() |> Enum.filter(&match?(["rm" | _], &1)) == [
+               ["rm", "-f", "-v", "ccc", "sss"],
+               ["rm", "-f", "-v", "lll"]
+             ]
+
+      assert ["network", "rm", "net"] in docker_args()
+      assert ["network", "rm", "nnn"] in docker_args()
+      assert Enum.any?(docker_args(), &("label=rsolv.instance=0123456789abcdef" in &1))
     end
   end
 end

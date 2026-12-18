@@ -824,6 +824,53 @@ defmodule RsolvHost.SidecarTest do
     end
   end
 
+  describe "test_path/2 (TEST's PATH, for test_env/2)" do
+    @env_format "{{json .Config.Env}}"
+
+    defp test_path(answer) do
+      FakeExec.script([{fn {"docker", ["inspect" | _], _} -> true end, answer}])
+      Sidecar.test_path(FakeExec, "t")
+    end
+
+    test "reads exactly one PATH from the daemon's Config.Env" do
+      assert test_path(ok(~s(["HOME=/h","PATH=/usr/bin:/bin"]\n))) == {:ok, "/usr/bin:/bin"}
+
+      assert [{"docker", ["inspect", "--format", @env_format, "t"], _}] = FakeExec.calls()
+    end
+
+    test "anything else is {:sandbox, :inspect}" do
+      for out <- [
+            ~s(["HOME=/h"]\n),
+            ~s(["PATH=/a","PATH=/b"]\n),
+            ~s(["PATH="]\n),
+            ~s(["PATH=/a\\n/b"]\n),
+            ~s(["PATH=/a"]\n["PATH=/b"]\n),
+            ~s(["PATH=/a"]\n\n),
+            ~s({"PATH":"/a"}\n),
+            ~s(["PATH=/a",1]\n),
+            ~s(null\n),
+            ""
+          ] do
+        assert isolated(fn -> test_path(ok(out)) end) == {:error, {:sandbox, :inspect}},
+               inspect(out)
+      end
+
+      assert isolated(fn -> test_path(ok(~s(["PATH=/a"]\n), 1)) end) ==
+               {:error, {:sandbox, :inspect}}
+
+      assert isolated(fn -> test_path({:error, :timeout}) end) == {:error, {:sandbox, :inspect}}
+    end
+
+    property "never raises, whatever docker answers" do
+      check all(answer <- exec_result(), max_runs: 300) do
+        result = isolated(fn -> test_path(answer) end)
+
+        assert match?({:ok, path} when is_binary(path), result) or
+                 result == {:error, {:sandbox, :inspect}}
+      end
+    end
+  end
+
   defp on_grammar?({:ok, %{status: 0, output: out}}, grammar) when is_binary(out),
     do: out =~ grammar
 
