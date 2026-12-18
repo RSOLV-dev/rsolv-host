@@ -22,7 +22,7 @@ defmodule RsolvHost.SidecarHost do
           arch: String.t() | nil,
           engine: String.t() | nil,
           runc: String.t() | nil,
-          seccomp: boolean(),
+          seccomp: String.t() | nil,
           cgroup: String.t() | nil,
           mem_total_mib: non_neg_integer()
         }
@@ -99,8 +99,7 @@ defmodule RsolvHost.SidecarHost do
          arch: get_in(version, ["Server", "Arch"]),
          engine: get_in(version, ["Server", "Version"]),
          runc: component(version, "runc"),
-         seccomp:
-           Enum.any?(List.wrap(info["SecurityOptions"]), &String.contains?(&1, "name=seccomp")),
+         seccomp: seccomp_profile(info["SecurityOptions"]),
          cgroup: info["CgroupVersion"],
          mem_total_mib: mib
        }}
@@ -116,6 +115,24 @@ defmodule RsolvHost.SidecarHost do
       {:ok, json}
     else
       _failed_or_not_an_object -> :error
+    end
+  end
+
+  # moby reports "name=seccomp,profile=<seccompProfilePath>": "builtin" (the
+  # default), "unconfined", or a custom profile's path. nil: no seccomp entry.
+  defp seccomp_profile(options) do
+    options
+    |> List.wrap()
+    |> Enum.find_value(fn option ->
+      pairs = option |> String.split(",") |> Map.new(&pair/1)
+      if pairs["name"] == "seccomp", do: pairs["profile"] || ""
+    end)
+  end
+
+  defp pair(option) do
+    case String.split(option, "=", parts: 2) do
+      [key, value] -> {key, value}
+      [key] -> {key, nil}
     end
   end
 
@@ -160,8 +177,9 @@ defmodule RsolvHost.SidecarHost do
 
   defp runc(version), do: admit(runc_admitted?(version), "runc:#{version}")
 
-  defp seccomp(true), do: :ok
-  defp seccomp(_other), do: refuse("seccomp")
+  defp seccomp("builtin"), do: :ok
+  defp seccomp(nil), do: refuse("seccomp")
+  defp seccomp(profile), do: refuse("seccomp:#{profile}")
 
   defp cgroup("2"), do: :ok
   defp cgroup(version), do: refuse("cgroup:#{version}")
