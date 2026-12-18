@@ -36,12 +36,14 @@ defmodule RsolvHost.SidecarHost do
 
   @doc "MemTotal in MiB from /proc/meminfo's text."
   @spec mem_total_mib(String.t()) :: {:ok, non_neg_integer()} | :error
-  def mem_total_mib(meminfo) do
+  def mem_total_mib(meminfo) when is_binary(meminfo) do
     case Regex.run(~r/^MemTotal:\s+(\d+) kB$/m, meminfo, capture: :all_but_first) do
       [kb] -> {:ok, div(String.to_integer(kb), 1024)}
       nil -> :error
     end
   end
+
+  def mem_total_mib(_meminfo), do: :error
 
   @doc """
   Whether runc `version` is admitted: strict SemVer with no suffix, past every
@@ -89,17 +91,18 @@ defmodule RsolvHost.SidecarHost do
   @docker_timeout_ms 30_000
 
   defp facts(env, exec, meminfo) do
-    with {:ok, version} <- docker_json(exec, "version"),
+    with {:ok, %{"Server" => %{} = server}} <- docker_json(exec, "version"),
          {:ok, info} <- docker_json(exec, "info"),
+         {:ok, seccomp} <- seccomp_profile(info["SecurityOptions"]),
          {:ok, text} <- meminfo.(),
          {:ok, mib} <- mem_total_mib(text) do
       {:ok,
        %{
          runner_environment: env["RUNNER_ENVIRONMENT"],
-         arch: get_in(version, ["Server", "Arch"]),
-         engine: get_in(version, ["Server", "Version"]),
-         runc: component(version, "runc"),
-         seccomp: seccomp_profile(info["SecurityOptions"]),
+         arch: server["Arch"],
+         engine: server["Version"],
+         runc: component(server["Components"], "runc"),
+         seccomp: seccomp,
          cgroup: info["CgroupVersion"],
          mem_total_mib: mib
        }}
@@ -120,13 +123,19 @@ defmodule RsolvHost.SidecarHost do
 
   # moby reports "name=seccomp,profile=<seccompProfilePath>": "builtin" (the
   # default), "unconfined", or a custom profile's path. nil: no seccomp entry.
-  defp seccomp_profile(options) do
-    options
-    |> List.wrap()
-    |> Enum.find_value(fn option ->
-      pairs = option |> String.split(",") |> Map.new(&pair/1)
-      if pairs["name"] == "seccomp", do: pairs["profile"] || ""
-    end)
+  defp seccomp_profile(nil), do: {:ok, nil}
+
+  defp seccomp_profile(options) when is_list(options) do
+    if Enum.all?(options, &is_binary/1),
+      do: {:ok, Enum.find_value(options, &seccomp_entry/1)},
+      else: :error
+  end
+
+  defp seccomp_profile(_malformed), do: :error
+
+  defp seccomp_entry(option) do
+    pairs = option |> String.split(",") |> Map.new(&pair/1)
+    if pairs["name"] == "seccomp", do: pairs["profile"] || ""
   end
 
   defp pair(option) do
@@ -136,11 +145,13 @@ defmodule RsolvHost.SidecarHost do
     end
   end
 
-  defp component(version, name) do
-    version
-    |> get_in(["Server", "Components"])
+  defp component(components, name) do
+    components
     |> List.wrap()
-    |> Enum.find_value(&(&1["Name"] == name && &1["Version"]))
+    |> Enum.find_value(fn
+      %{"Name" => ^name, "Version" => version} -> version
+      _other -> nil
+    end)
   end
 
   @doc """
@@ -162,9 +173,9 @@ defmodule RsolvHost.SidecarHost do
   defp runner_environment(_other), do: refuse("runner_environment")
 
   defp arch(arch) when arch in ["amd64", "arm64"], do: :ok
-  defp arch(arch), do: refuse("arch:#{arch}")
+  defp arch(arch), do: refuse("arch", arch)
 
-  defp engine(version), do: admit(engine_admitted?(version), "engine:#{version}")
+  defp engine(version), do: admit(engine_admitted?(version), "engine", version)
 
   defp engine_admitted?(version) when is_binary(version) do
     case Version.parse(version) do
@@ -175,20 +186,25 @@ defmodule RsolvHost.SidecarHost do
 
   defp engine_admitted?(_version), do: false
 
-  defp runc(version), do: admit(runc_admitted?(version), "runc:#{version}")
+  defp runc(version), do: admit(runc_admitted?(version), "runc", version)
 
   defp seccomp("builtin"), do: :ok
   defp seccomp(nil), do: refuse("seccomp")
-  defp seccomp(profile), do: refuse("seccomp:#{profile}")
+  defp seccomp(profile), do: refuse("seccomp", profile)
 
   defp cgroup("2"), do: :ok
-  defp cgroup(version), do: refuse("cgroup:#{version}")
+  defp cgroup(version), do: refuse("cgroup", version)
 
   defp memory(mib, floor) when is_integer(mib) and mib >= floor, do: :ok
-  defp memory(mib, floor), do: refuse("memory:#{mib}:#{floor}")
+  defp memory(mib, floor) when is_integer(mib), do: refuse("memory:#{mib}:#{floor}")
+  defp memory(_malformed, _floor), do: refuse("engine:unreadable")
 
-  defp admit(true, _why), do: :ok
-  defp admit(false, why), do: refuse(why)
+  defp admit(true, _fact, _value), do: :ok
+  defp admit(false, fact, value), do: refuse(fact, value)
+
+  # Only a string (or nil, for an absent fact) is ever interpolated.
+  defp refuse(fact, value) when is_binary(value) or is_nil(value), do: refuse("#{fact}:#{value}")
+  defp refuse(_fact, _malformed), do: refuse("engine:unreadable")
 
   defp refuse(why), do: {:error, {:sidecar_host_unsupported, why}}
 end
