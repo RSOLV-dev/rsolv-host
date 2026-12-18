@@ -33,10 +33,19 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
     end
   end
 
+  # Every atom the module's code can name: its atom table, and every atom
+  # inside its literals (a map's keys, a keyword list), from the disassembly.
   defp atoms(beam) do
-    {:ok, {_module, [atoms: atoms]}} = :beam_lib.chunks(beam, [:atoms])
-    for {_index, atom} <- atoms, do: atom
+    {:ok, {_module, [atoms: table]}} = :beam_lib.chunks(beam, [:atoms])
+    {:beam_file, _module, _exports, _attrs, _info, code} = :beam_disasm.file(beam)
+    MapSet.new(for({_index, atom} <- table, do: atom) ++ deep_atoms(code, []))
   end
+
+  defp deep_atoms(term, acc) when is_atom(term), do: [term | acc]
+  defp deep_atoms(term, acc) when is_tuple(term), do: deep_atoms(Tuple.to_list(term), acc)
+  defp deep_atoms(term, acc) when is_map(term), do: deep_atoms(Map.to_list(term), acc)
+  defp deep_atoms([head | tail], acc), do: deep_atoms(tail, deep_atoms(head, acc))
+  defp deep_atoms(_other, acc), do: acc
 
   defp verify_source, do: :code.which(RsolvHost.Roles.Verify) |> source()
   defp sidecar_source, do: :code.which(RsolvHost.Sidecar) |> source()

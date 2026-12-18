@@ -180,6 +180,18 @@ defmodule RsolvHost.Roles.Verify do
   `RsolvHost.SidecarHost.check/3`) and `:observe`, called with a side's
   directories once its BUILD is copied for TEST and before the BUILD's are
   removed.
+
+  For tests, and ignored outside a test build (none of their code is
+  compiled into a release), the hostile suite's hooks (RFC-151 T10b):
+  `:sidecar_entry`, `fn kind, major -> {:ok, entry} | :error end`, resolves
+  each service's entry in place of the pin table (`RsolvHost.Sidecar` still
+  requires the entry's kind and major to be the service's); `:before_test`,
+  called with `%{side:, test_id:, sidecar_ids:}` once per side, after its
+  sidecars' evidence and before TEST's first exec; and `:after_test_exec`,
+  called with `%{side:, step:, test_id:, sidecar_ids:, check:}` after every
+  TEST exec of a sidecar plan and its `RsolvHost.Sidecar.after_exec/1`
+  check, whose result is `check`, before the role acts on it. `step` is
+  `{:test_prepare, index}`, `:test` or `:report`.
   """
   @spec run(map(), map(), keyword()) :: Outcome.result()
   def run(%{issue: issue}, env, deps \\ []) do
@@ -329,7 +341,7 @@ defmodule RsolvHost.Roles.Verify do
     exec = RsolvHost.exec()
 
     with {:ok, arch} <- SidecarHost.check(ctx.env, exec, Keyword.take(ctx.deps, [:meminfo])),
-         :ok <- pull(plan.services, arch, exec) do
+         :ok <- pull(ctx, plan.services, arch, exec) do
       {:ok, Map.put(ctx, :arch, arch)}
     else
       {:error, {:sidecar_host_unsupported, _why}} = refused -> refused
@@ -337,9 +349,9 @@ defmodule RsolvHost.Roles.Verify do
     end
   end
 
-  defp pull(services, arch, exec) do
+  defp pull(ctx, services, arch, exec) do
     Enum.reduce_while(services, :ok, fn svc, :ok ->
-      case Sidecar.pull(entry(svc), arch, exec) do
+      case Sidecar.pull(entry(ctx, svc), arch, exec, Map.to_list(unpinned(ctx))) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -348,8 +360,45 @@ defmodule RsolvHost.Roles.Verify do
 
   # The pin table's entry; `VerifyPlan.decode/1` admitted only pinned services,
   # and `Sidecar` refuses anything else (`:error` included) as `{:sidecar, :image}`.
-  defp entry(%{kind: kind, major: major}) do
-    with {:ok, entry} <- Sidecars.fetch(kind, major), do: entry
+  # A test build's `:sidecar_entry` may replace it (and only then lifts
+  # `Sidecar`'s pin check, never its kind and major match); its other hooks
+  # run in the live side. A release compiles none of it.
+  if Mix.env() == :test do
+    defp entry(ctx, %{kind: kind, major: major}) do
+      fetch = Keyword.get(ctx.deps, :sidecar_entry, &Sidecars.fetch/2)
+      with {:ok, entry} <- fetch.(kind, major), do: entry
+    end
+
+    defp unpinned(ctx),
+      do: if(Keyword.has_key?(ctx.deps, :sidecar_entry), do: %{allow_unpinned: true}, else: %{})
+
+    defp before_test_hook(ctx, sbx, side),
+      do: hook(ctx, :before_test, %{side: side} |> Map.merge(ids(sbx)))
+
+    defp after_test_exec_hook(ctx, sbx, step, check),
+      do:
+        hook(
+          ctx,
+          :after_test_exec,
+          %{side: ctx.test_side, step: step, check: check} |> Map.merge(ids(sbx))
+        )
+
+    defp ids(sbx), do: %{test_id: sbx.ids.sandbox, sidecar_ids: Sandbox.sidecar_ids(sbx)}
+
+    defp hook(ctx, name, arg) do
+      case Keyword.get(ctx.deps, name) do
+        nil -> :ok
+        fun -> fun.(arg)
+      end
+    end
+  else
+    defp entry(_ctx, %{kind: kind, major: major}) do
+      with {:ok, entry} <- Sidecars.fetch(kind, major), do: entry
+    end
+
+    defp unpinned(_ctx), do: %{}
+    defp before_test_hook(_ctx, _sbx, _side), do: :ok
+    defp after_test_exec_hook(_ctx, _sbx, _step, _check), do: :ok
   end
 
   # G1(a): the released binary's peak memory, for the job log only.
@@ -547,16 +596,19 @@ defmodule RsolvHost.Roles.Verify do
 
     with {:ok, path} <- Sidecar.test_path(sbx.exec, sbx.ids.sandbox),
          {:ok, id, evidence} <-
-           Sidecar.start(svc, %{
-             exec: sbx.exec,
-             entry: entry(svc),
-             name: name,
-             test_id: sbx.ids.sandbox,
-             labels: ctx.labels,
-             arch: ctx.arch,
-             created: ctx.created,
-             deadline: deadline
-           }) do
+           Sidecar.start(
+             svc,
+             Map.merge(unpinned(ctx), %{
+               exec: sbx.exec,
+               entry: entry(ctx, svc),
+               name: name,
+               test_id: sbx.ids.sandbox,
+               labels: ctx.labels,
+               arch: ctx.arch,
+               created: ctx.created,
+               deadline: deadline
+             })
+           ) do
       {:ok, Sandbox.record_sidecar(sbx, name, id), Sidecar.test_env(svc, path), evidence}
     else
       {:error, reason, id_or_name} ->
@@ -643,10 +695,16 @@ defmodule RsolvHost.Roles.Verify do
   defp project(ctx, sbx, plan, failed, deadline) do
     install = min(now() + plan.install_timeout_s * 1_000, deadline)
 
-    with {:ok, installed} <- run_steps(ctx, sbx, plan.install, install, failed),
+    with {:ok, installed} <- run_steps(ctx, sbx, {:install, plan.install}, install, failed),
          :ok <- offline(sbx),
          {:ok, prepared} <-
-           run_steps(ctx, sbx, plan.prepare, min(now() + @prepare_timeout_ms, deadline), failed) do
+           run_steps(
+             ctx,
+             sbx,
+             {:prepare, plan.prepare},
+             min(now() + @prepare_timeout_ms, deadline),
+             failed
+           ) do
       {install, prepare} = (installed ++ prepared) |> evidence() |> Enum.split(length(installed))
       {:ok, %{"install" => install, "prepare" => prepare}}
     end
@@ -704,6 +762,7 @@ defmodule RsolvHost.Roles.Verify do
   defp test_steps(ctx, sbx, sidecars, plan, side, deadline) do
     plan = %{plan | env: Map.merge(plan.env, sidecars.env)}
     ctx = if plan.services == [], do: ctx, else: Map.put(ctx, :test_side, side)
+    before_test_hook(ctx, sbx, side)
 
     with {:ok, result} <- test_steps(ctx, sbx, plan, side, deadline),
          do: {:ok, result, sidecars.evidence}
@@ -730,7 +789,7 @@ defmodule RsolvHost.Roles.Verify do
     prepare = min(now() + @prepare_timeout_ms, deadline)
 
     watched(used, ctx, sbx, fn ->
-      run_steps(ctx, sbx, plan.test_prepare, prepare, failed, plan.env)
+      run_steps(ctx, sbx, {:test_prepare, plan.test_prepare}, prepare, failed, plan.env)
     end)
   end
 
@@ -755,10 +814,11 @@ defmodule RsolvHost.Roles.Verify do
   # One deadline for all of a stage's steps. Each step's output is logged;
   # `{:ok, outputs}` keeps it, or `:over` past the evidence step cap. Any
   # step that fails, times out or floods its output is `failed`.
-  defp run_steps(ctx, sbx, argvs, deadline, failed, env \\ %{}) do
+  defp run_steps(ctx, sbx, {stage, argvs}, deadline, failed, env \\ %{}) do
     argvs
-    |> Enum.reduce_while({:ok, []}, fn argv, {:ok, outputs} ->
-      case sbx |> timed(argv, deadline, @step_max_bytes, env) |> checked(ctx, sbx) do
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {argv, i}, {:ok, outputs} ->
+      case sbx |> timed(argv, deadline, @step_max_bytes, env) |> checked(ctx, sbx, {stage, i}) do
         {:verify_error, _kind, _reason} = died_or_unchecked ->
           {:halt, died_or_unchecked}
 
@@ -804,7 +864,7 @@ defmodule RsolvHost.Roles.Verify do
       @test_max_bytes,
       plan.env
     )
-    |> checked(ctx, sbx)
+    |> checked(ctx, sbx, :test)
     |> case do
       {:verify_error, _kind, _reason} = died_or_unchecked ->
         died_or_unchecked
@@ -851,22 +911,28 @@ defmodule RsolvHost.Roles.Verify do
   # §2.4 step 6, after every exec in a TEST with sidecars and before its
   # result means anything: a TEST or sidecar that died is the sandbox's,
   # never the side's result; an inspect Docker can't answer exactly, too.
-  # A step the deadline never started ran nothing to check.
-  defp checked({:error, :deadline} = never_ran, _ctx, _sbx), do: never_ran
+  # A step the deadline never started ran nothing to check. A test build's
+  # `:after_test_exec` sees the check before it is acted on.
+  defp checked({:error, :deadline} = never_ran, _ctx, _sbx, _step), do: never_ran
 
-  defp checked(result, %{test_side: side}, sbx) do
-    case Sidecar.after_exec(%{
-           exec: sbx.exec,
-           test_id: sbx.ids.sandbox,
-           sidecar_ids: Sandbox.sidecar_ids(sbx)
-         }) do
+  defp checked(result, %{test_side: side} = ctx, sbx, step) do
+    check =
+      Sidecar.after_exec(%{
+        exec: sbx.exec,
+        test_id: sbx.ids.sandbox,
+        sidecar_ids: Sandbox.sidecar_ids(sbx)
+      })
+
+    after_test_exec_hook(ctx, sbx, step, check)
+
+    case check do
       :ok -> result
       {:died, why} -> {:verify_error, "sandbox_died_" <> side, why}
       {:error, reason} -> {:verify_error, "sandbox", reason}
     end
   end
 
-  defp checked(result, _ctx, _sbx), do: result
+  defp checked(result, _ctx, _sbx, _step), do: result
 
   defp timed_out({:ok, %{status: status}}, true) when status in @timeout_statuses,
     do: {:timed_out, status}
@@ -885,7 +951,7 @@ defmodule RsolvHost.Roles.Verify do
   defp report_bytes(ctx, sbx, %{report: %{argv: argv}} = plan, _output, deadline) do
     sbx
     |> timed(argv, min(now() + @report_timeout_ms, deadline), @report_max_bytes, plan.env)
-    |> checked(ctx, sbx)
+    |> checked(ctx, sbx, :report)
     |> case do
       {:verify_error, _kind, _reason} = died_or_unchecked ->
         died_or_unchecked
