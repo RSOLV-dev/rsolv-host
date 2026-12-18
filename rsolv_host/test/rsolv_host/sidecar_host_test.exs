@@ -56,4 +56,20 @@ defmodule RsolvHost.SidecarHostTest do
       for v <- vulnerable, do: refute(SidecarHost.runc_admitted?(v), "#{v} is affected")
     end
   end
+
+  describe "the memory floor (RFC-151 §2.3, D5)" do
+    test "is derived from the named limits: 3584 + 1024 + 1536 + 1229 = 7373 MiB" do
+      assert RsolvHost.Sandbox.sidecar_test_memory_mib() == 3584
+      assert SidecarHost.memory_floor_mib() == 7373
+    end
+
+    test "MemTotal is read from /proc/meminfo's kB" do
+      assert SidecarHost.mem_total_mib("MemTotal:        8115164 kB\nMemFree: 1 kB\n") ==
+               {:ok, 7924}
+
+      assert SidecarHost.mem_total_mib("MemFree: 1 kB\nMemTotal: 1048576 kB\n") == {:ok, 1024}
+      assert SidecarHost.mem_total_mib("nope") == :error
+      assert SidecarHost.mem_total_mib("MemTotal: 8 MB\n") == :error
+    end
+  end
 end
