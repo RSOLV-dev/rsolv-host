@@ -1,8 +1,8 @@
 defmodule RsolvHost.BaseFactsRailsPgTest do
   # RFC-151 Phase 1, plan T21 step 2: the Rails-on-Postgres base-facts contract
   # fixture, with the base workflow's contents. The probes are the platform's
-  # `VerifyPlans.probes("rspec", true)` at rsolv-platform b6d094d8 plus the one
-  # workflow. The export is copied to rsolv-platform's
+  # `VerifyPlans.probes("rspec", true)` (test/fixtures/base_probes.json, copied
+  # from rsolv-platform's export) plus the one workflow. The export is copied to rsolv-platform's
   # test/fixtures/rsolv_host/base_facts_rails_pg.json, where T25 builds the
   # v3 plan from it, so `CiServices` parses bytes this reader produced.
   use ExUnit.Case, async: true
@@ -72,15 +72,9 @@ defmodule RsolvHost.BaseFactsRailsPgTest do
     """
   }
 
-  @probes Enum.sort(~w(.bundle/config .config .mise .mise.local.toml .mise.toml .miserc.toml
-               .python-version .rtx.local.toml .rtx.toml .ruby-version .tool-versions
-               Gemfile Gemfile.lock Pipfile Pipfile.lock _pytest _pytest.py build.gradle
-               build.gradle.kts composer.json config/database.yml db gems.locked gems.rb
-               jest.config.js jest.config.ts mise mise.local.toml mise.toml mix.exs
-               package.json pip pip.py poetry.lock pom.xml py.py pyproject.toml pytest
-               pytest.ini pytest.py requirements.txt setup.cfg setup.py sitecustomize.py
-               spec storage test/test_helper.exs tox.ini usercustomize.py uv.lock uv.toml
-               vitest.config.js vitest.config.ts) ++ [@workflow])
+  @base_probes Path.expand("../fixtures/base_probes.json", __DIR__)
+  @external_resource @base_probes
+  @probes @base_probes |> File.read!() |> JSON.decode!() |> Kernel.++([@workflow]) |> Enum.sort()
 
   setup do: RsolvHost.VerifyDocker.unique_tmp_dir()
 
