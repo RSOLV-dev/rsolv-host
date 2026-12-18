@@ -662,6 +662,144 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
     end
   end
 
+  # T10b: test-build hooks, for the hostile cases that must observe or perturb
+  # a side while it runs (H8c, H13, H17, H24).
+  describe "test-build hooks (T10b)" do
+    defp run_hooked(context, hooks, plan \\ plan_v3()) do
+      platform(context, plan)
+      Verify.run(%{issue: 7}, context.env, deps(context, hooks))
+    end
+
+    # Each message `tag` the hooks sent, oldest first.
+    defp hooked(tag, acc \\ []) do
+      receive do
+        {^tag, arg, at} -> hooked(tag, [{arg, at} | acc])
+      after
+        0 -> Enum.reverse(acc)
+      end
+    end
+
+    defp recorder(tag) do
+      test = self()
+
+      fn arg ->
+        send(test, {tag, arg, length(FakeExec.calls())})
+        :ok
+      end
+    end
+
+    defp without_restart_after_crash(entry),
+      do: %{
+        entry
+        | settings: Enum.reject(entry.settings, &match?({"restart_after_crash", _, _}, &1))
+      }
+
+    test ":before_test runs once per side, after the sidecar's evidence exec and before TEST's first exec",
+         context do
+      sandbox(context)
+      run_hooked(context, before_test: recorder(:before_test))
+      calls = FakeExec.calls()
+
+      assert [{red, red_at}, {green, green_at}] = hooked(:before_test)
+
+      for {side, arg, at} <- [{"red", red, red_at}, {"green", green, green_at}] do
+        assert arg == %{side: side, test_id: test_id(side), sidecar_ids: [sidecar_id(side)]}
+        id = sidecar_id(side)
+        evidence = index(calls, &match?({"docker", ["exec", ^id, "psql" | _], _}, &1))
+        first_test_exec = index(calls, &in_test?(&1, side))
+
+        assert evidence < at and at <= first_test_exec
+      end
+    end
+
+    test ":after_test_exec runs after every TEST exec's check, and is passed its result",
+         context do
+      sandbox(context)
+      run_hooked(context, after_test_exec: recorder(:after_test_exec))
+      calls = FakeExec.calls()
+      seen = hooked(:after_test_exec)
+
+      assert for({arg, _at} <- seen, do: {arg.side, arg.step, arg.check}) ==
+               for(
+                 side <- ["red", "green"],
+                 step <- [{:test_prepare, 0}, :test, :report],
+                 do: {side, step, :ok}
+               )
+
+      for {arg, at} <- seen do
+        assert arg.test_id == test_id(arg.side) and arg.sidecar_ids == [sidecar_id(arg.side)]
+        # Just before the hook (the disk watchdog's du/df aside): a TEST exec, then its check.
+        assert [
+                 exec,
+                 {"docker", ["inspect", "-f", @test_format, _], _},
+                 {"docker", ["inspect", "-f", @sidecar_format, _], _}
+               ] =
+                 calls
+                 |> Enum.take(at)
+                 |> Enum.filter(&match?({"docker", _, _}, &1))
+                 |> Enum.take(-3)
+
+        assert in_test?(exec, arg.side)
+      end
+    end
+
+    test ":after_test_exec sees a death's check before the role ends the side", context do
+      sandbox(context, [
+        {fn {"docker", ["inspect", "-f", @sidecar_format, id], _} ->
+           id == sidecar_id("green")
+         end,
+         fn _call ->
+           if after_exec?(:test_prepare, "green"), do: ok("false 137 0\n"), else: ok("true 0 0\n")
+         end}
+      ])
+
+      assert run_hooked(context, after_test_exec: recorder(:after_test_exec)) ==
+               {:error, {:sidecar, :died}}
+
+      assert {%{side: "green", step: {:test_prepare, 0}, check: {:died, {:sidecar, :died}}}, _at} =
+               List.last(hooked(:after_test_exec))
+    end
+
+    test ":sidecar_entry replaces the pin table: an entry without restart_after_crash creates without it",
+         context do
+      sandbox(context)
+      test = self()
+
+      hook = fn kind, major ->
+        send(test, {:sidecar_entry, {kind, major}, 0})
+        {:ok, without_restart_after_crash(context.entry)}
+      end
+
+      run_hooked(context, sidecar_entry: hook)
+
+      creates = for ["create" | args] <- docker_calls(), do: args
+      assert length(creates) == 2
+      for args <- creates, do: refute("restart_after_crash=off" in args)
+      assert %{"red" => %{"exit_code" => 1}, "green" => %{}} = posted_body("verification")
+      assert {{"postgres", 17}, 0} in hooked(:sidecar_entry)
+    end
+
+    test ":sidecar_entry never relaxes the kind/major match (T8): another major's entry is refused, nothing created",
+         context do
+      sandbox(context)
+      other_major = fn _kind, _major -> {:ok, %{context.entry | major: 16}} end
+
+      assert run_hooked(context, sidecar_entry: other_major) == {:error, {:sidecar, :image}}
+
+      assert posted_body("verification")["error"] == "sandbox"
+      refute Enum.any?(docker_calls(), &match?(["create" | _], &1))
+    end
+
+    test ":sidecar_entry answering :error fails closed: refused before any pull", context do
+      sandbox(context)
+
+      assert run_hooked(context, sidecar_entry: fn _kind, _major -> :error end) ==
+               {:error, {:sidecar, :image}}
+
+      refute Enum.any?(docker_calls(), &match?([c | _] when c in ["pull", "run", "create"], &1))
+    end
+  end
+
   describe "the real binary's peak RSS (G1(a))" do
     test "a sidecar plan writes it to the job log once", context do
       sandbox(context)
