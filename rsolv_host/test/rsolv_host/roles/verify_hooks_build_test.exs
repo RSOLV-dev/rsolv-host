@@ -7,7 +7,12 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
 
   alias RsolvHost.FakeExec
 
-  @hooks [:sidecar_entry, :before_test, :after_test_exec, :allow_unpinned]
+  # Every key the role may read from its `deps`. A new key fails the
+  # allowlist test below until it is classified here: a hook (test-only) or
+  # a general dep.
+  @hook_only [:observe, :sidecar_entry, :before_test, :after_test_exec]
+  @general [:io, :probe, :stat, :budget_ms, :disk_poll_ms, :disk_allowance_bytes, :meminfo]
+  @hooks @hook_only ++ [:allow_unpinned]
 
   # Compiles `path` as `probe` under `env`; the probe is unloaded on exit.
   defp compile_as(path, module, probe, env) do
@@ -65,6 +70,72 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
     # The control: the same source, built for test, reads every hook.
     for hook <- @hooks, do: assert(hook in test_atoms, inspect(hook))
     for hook <- @hooks, do: refute(hook in prod_atoms, inspect(hook))
+  end
+
+  # Every `deps` read in the role's source: `Keyword.get/take/has_key?/fetch`
+  # or `[]` on `ctx.deps` (or `run/3`'s `deps`). A read by a non-literal key
+  # is recorded with the function it is in; `hook/3`'s callers name their
+  # keys as literals. Any other use of `ctx.deps` is a stray.
+  defp deps_reads(source) do
+    acc = %{keys: [], dynamic: [], stray: [], fun: nil}
+    {_ast, acc} = source |> Code.string_to_quoted!() |> Macro.prewalk(acc, &read/2)
+    acc
+  end
+
+  defp read({def, _, [head | _]} = node, acc) when def in [:def, :defp],
+    do: {node, %{acc | fun: fun_name(head)}}
+
+  defp read({{:., _, [{:__aliases__, _, [:Keyword]}, f]}, meta, [deps, key | rest]} = node, acc)
+       when f in [:get, :take, :has_key?, :fetch] do
+    if deps?(deps), do: {{:read, meta, rest}, key(key, acc)}, else: {node, acc}
+  end
+
+  defp read({{:., _, [Access, :get]}, meta, [deps, key]} = node, acc) do
+    if deps?(deps), do: {{:read, meta, []}, key(key, acc)}, else: {node, acc}
+  end
+
+  defp read({:hook, _, [_ctx, key, _arg]} = node, acc) when is_atom(key),
+    do: {node, %{acc | keys: [key | acc.keys]}}
+
+  defp read({{:., _, [{:ctx, _, _}, :deps]}, _, _} = node, acc),
+    do: {node, %{acc | stray: [{acc.fun, Macro.to_string(node)} | acc.stray]}}
+
+  defp read({:deps, _, ctx} = node, acc) when is_atom(ctx) and acc.fun != :run,
+    do: {node, %{acc | stray: [{acc.fun, :deps} | acc.stray]}}
+
+  defp read(node, acc), do: {node, acc}
+
+  defp deps?({{:., _, [{:ctx, _, _}, :deps]}, _, _}), do: true
+  defp deps?({:deps, _, ctx}) when is_atom(ctx), do: true
+  defp deps?(_other), do: false
+
+  defp key(key, acc) when is_atom(key), do: %{acc | keys: [key | acc.keys]}
+
+  defp key(keys, acc) when is_list(keys) do
+    if Enum.all?(keys, &is_atom/1),
+      do: %{acc | keys: keys ++ acc.keys},
+      else: %{acc | dynamic: [acc.fun | acc.dynamic]}
+  end
+
+  defp key(_dynamic, acc), do: %{acc | dynamic: [acc.fun | acc.dynamic]}
+
+  defp fun_name({:when, _, [head | _]}), do: fun_name(head)
+  defp fun_name({name, _, _}), do: name
+
+  test "every deps key the role reads is classified, and a prod build holds none of the hook-only ones" do
+    reads = deps_reads(File.read!(verify_source()))
+
+    assert reads.stray == []
+    # Only `hook/3` reads by a key it was passed.
+    assert Enum.uniq(reads.dynamic) == [:hook]
+    assert Enum.uniq(reads.keys) -- (@hook_only ++ @general) == []
+    # The control: the list isn't stale.
+    assert @hook_only -- reads.keys == []
+
+    prod_atoms =
+      atoms(compile_as(verify_source(), RsolvHost.Roles.Verify, VerifyProdKeysProbe, :prod))
+
+    for hook <- @hook_only, do: refute(hook in prod_atoms, inspect(hook))
   end
 
   test "a prod build of Sidecar ignores allow_unpinned: an off-table entry is refused before any docker call" do

@@ -779,7 +779,7 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
       assert {{"postgres", 17}, 0} in hooked(:sidecar_entry)
     end
 
-    test ":sidecar_entry never relaxes the kind/major match (T8): another major's entry is refused, nothing created",
+    test ":sidecar_entry never relaxes the kind/major match (T8): another major's entry is refused, nothing pulled or created",
          context do
       sandbox(context)
       other_major = fn _kind, _major -> {:ok, %{context.entry | major: 16}} end
@@ -787,7 +787,7 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
       assert run_hooked(context, sidecar_entry: other_major) == {:error, {:sidecar, :image}}
 
       assert posted_body("verification")["error"] == "sandbox"
-      refute Enum.any?(docker_calls(), &match?(["create" | _], &1))
+      refute Enum.any?(docker_calls(), &match?([c | _] when c in ["pull", "create"], &1))
     end
 
     test ":sidecar_entry answering :error fails closed: refused before any pull", context do
