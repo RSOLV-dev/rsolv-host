@@ -1,5 +1,6 @@
 defmodule RsolvHost.SidecarHostTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
   alias RsolvHost.{FakeExec, SidecarHost}
 
   describe "runc_admitted?/1 (RFC-151 §2.5 table)" do
@@ -170,12 +171,12 @@ defmodule RsolvHost.SidecarHostTest do
 
     defp ok(output), do: {:ok, %{status: 0, output: output}}
 
-    defp check(env \\ @env, meminfo \\ {:ok, @meminfo}),
+    defp run_check(env \\ @env, meminfo \\ {:ok, @meminfo}),
       do: SidecarHost.check(env, FakeExec, meminfo: fn -> meminfo end)
 
     test "admits the measured hosted runner and returns the daemon's architecture" do
       script(ok(docker_version()), ok(docker_info()))
-      assert check() == {:ok, "arm64"}
+      assert run_check() == {:ok, "arm64"}
 
       assert [{"docker", ["version" | _], v_opts}, {"docker", ["info" | _], i_opts}] =
                FakeExec.calls()
@@ -185,12 +186,12 @@ defmodule RsolvHost.SidecarHostTest do
 
     test "refuses a runner that isn't GitHub-hosted, from the env it is given" do
       script(ok(docker_version()), ok(docker_info()))
-      assert check(%{}) == {:error, {:sidecar_host_unsupported, "runner_environment"}}
+      assert run_check(%{}) == {:error, {:sidecar_host_unsupported, "runner_environment"}}
     end
 
     test "refuses an engine that reports no runc component" do
       script(ok(docker_version([])), ok(docker_info()))
-      assert check() == {:error, {:sidecar_host_unsupported, "runc:"}}
+      assert run_check() == {:error, {:sidecar_host_unsupported, "runc:"}}
     end
 
     # moby (v26.0.0, v28.0.4) daemon/info.go reports "name=seccomp,profile=" <>
@@ -215,24 +216,24 @@ defmodule RsolvHost.SidecarHostTest do
       @result result
       test "SecurityOptions #{inspect(options)} is #{inspect(result)}" do
         script(ok(docker_version()), ok(docker_info(%{"SecurityOptions" => @options})))
-        assert check() == @result
+        assert run_check() == @result
       end
     end
 
     test "refuses an engine without seccomp" do
       script(ok(docker_version()), ok(docker_info(%{"SecurityOptions" => ["name=apparmor"]})))
-      assert check() == {:error, {:sidecar_host_unsupported, "seccomp"}}
+      assert run_check() == {:error, {:sidecar_host_unsupported, "seccomp"}}
     end
 
     test "refuses cgroup v1" do
       script(ok(docker_version()), ok(docker_info(%{"CgroupVersion" => "1"})))
-      assert check() == {:error, {:sidecar_host_unsupported, "cgroup:1"}}
+      assert run_check() == {:error, {:sidecar_host_unsupported, "cgroup:1"}}
     end
 
     test "refuses MemTotal one MiB under the floor" do
       script(ok(docker_version()), ok(docker_info()))
 
-      assert check(@env, {:ok, "MemTotal: #{7372 * 1024} kB\n"}) ==
+      assert run_check(@env, {:ok, "MemTotal: #{7372 * 1024} kB\n"}) ==
                {:error, {:sidecar_host_unsupported, "memory:7372:7373"}}
     end
 
@@ -256,8 +257,119 @@ defmodule RsolvHost.SidecarHostTest do
       test "refuses when #{name}" do
         script(@version, @info)
 
-        assert check(@env, @meminfo_answer) ==
+        assert run_check(@env, @meminfo_answer) ==
                  {:error, {:sidecar_host_unsupported, "engine:unreadable"}}
+      end
+    end
+  end
+
+  describe "malformed facts are refused, never a crash (review #27)" do
+    @admitted %{
+      runner_environment: "github-hosted",
+      engine: "28.0.4",
+      runc: "1.5.3",
+      seccomp: "builtin",
+      cgroup: "2",
+      mem_total_mib: 7905,
+      arch: "amd64"
+    }
+
+    defp json do
+      tree(
+        one_of([
+          constant(nil),
+          boolean(),
+          integer(),
+          float(),
+          string(:printable, max_length: 12)
+        ]),
+        fn child ->
+          one_of([
+            list_of(child, max_length: 3),
+            map_of(string(:alphanumeric, max_length: 6), child, max_length: 3)
+          ])
+        end
+      )
+    end
+
+    # What JSON can't produce, too: verdict/1 is public.
+    defp any_term, do: one_of([json(), term()])
+
+    defp refusal?({:error, {:sidecar_host_unsupported, why}}) when is_binary(why), do: true
+    defp refusal?(_other), do: false
+
+    property "verdict/1 refuses a non-string fact as engine:unreadable, whatever its shape" do
+      check all(
+              key <- member_of([:arch, :engine, :runc, :seccomp, :cgroup]),
+              value <- filter(any_term(), &(not is_binary(&1) and not is_nil(&1)))
+            ) do
+        assert SidecarHost.verdict(Map.put(@admitted, key, value)) ==
+                 {:error, {:sidecar_host_unsupported, "engine:unreadable"}}
+      end
+    end
+
+    property "verdict/1 refuses a non-integer MemTotal as engine:unreadable" do
+      check all(value <- filter(any_term(), &(not is_integer(&1)))) do
+        assert SidecarHost.verdict(%{@admitted | mem_total_mib: value}) ==
+                 {:error, {:sidecar_host_unsupported, "engine:unreadable"}}
+      end
+    end
+
+    property "verdict/1 answers :ok or a refusal for any value of any fact" do
+      check all(
+              key <- member_of(Map.keys(@admitted)),
+              value <- one_of([any_term(), string(:printable)])
+            ) do
+        result = SidecarHost.verdict(Map.put(@admitted, key, value))
+        assert result == :ok or refusal?(result), inspect(result)
+      end
+    end
+
+    property "check/3 answers {:ok, arch} or a refusal for any docker JSON, never raising" do
+      component =
+        one_of([
+          json(),
+          fixed_map(%{"Name" => one_of([constant("runc"), json()]), "Version" => json()})
+        ])
+
+      server =
+        one_of([
+          json(),
+          fixed_map(%{
+            "Version" => one_of([constant("28.0.4"), json()]),
+            "Arch" => one_of([constant("amd64"), json()]),
+            "Components" => one_of([json(), list_of(component, max_length: 4)])
+          })
+        ])
+
+      options =
+        one_of([
+          json(),
+          list_of(one_of([string(:printable, max_length: 30), json()]), max_length: 4)
+        ])
+
+      FakeExec.script([
+        {fn {"docker", ["version" | _], _} -> true end,
+         fn _call -> Process.get(:docker_version) end},
+        {fn {"docker", ["info" | _], _} -> true end, fn _call -> Process.get(:docker_info) end}
+      ])
+
+      check all(
+              version <- one_of([json(), fixed_map(%{"Server" => server})]),
+              info <-
+                one_of([
+                  json(),
+                  fixed_map(%{
+                    "SecurityOptions" => options,
+                    "CgroupVersion" => one_of([constant("2"), json()])
+                  })
+                ]),
+              meminfo <- one_of([constant({:ok, @meminfo}), constant({:ok, 42}), constant(:what)])
+            ) do
+        Process.put(:docker_version, ok(JSON.encode!(version)))
+        Process.put(:docker_info, ok(JSON.encode!(info)))
+        result = SidecarHost.check(@env, FakeExec, meminfo: fn -> meminfo end)
+        assert result in [{:ok, "amd64"}, {:ok, "arm64"}] or refusal?(result), inspect(result)
       end
     end
   end
