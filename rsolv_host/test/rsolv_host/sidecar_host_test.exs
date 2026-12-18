@@ -79,7 +79,7 @@ defmodule RsolvHost.SidecarHostTest do
       runner_environment: "github-hosted",
       engine: "28.0.4",
       runc: "1.5.3",
-      seccomp: true,
+      seccomp: "builtin",
       cgroup: "2",
       mem_total_mib: 7905,
       arch: "arm64"
@@ -102,7 +102,11 @@ defmodule RsolvHost.SidecarHostTest do
           {:engine, nil, "engine:"},
           {:runc, "1.4.0-rc.3", "runc:1.4.0-rc.3"},
           {:runc, nil, "runc:"},
-          {:seccomp, false, "seccomp"},
+          {:seccomp, nil, "seccomp"},
+          {:seccomp, "unconfined", "seccomp:unconfined"},
+          {:seccomp, "", "seccomp:"},
+          {:seccomp, "default", "seccomp:default"},
+          {:seccomp, "/etc/docker/seccomp.json", "seccomp:/etc/docker/seccomp.json"},
           {:cgroup, "1", "cgroup:1"},
           {:cgroup, nil, "cgroup:"},
           {:mem_total_mib, 7372, "memory:7372:7373"}
@@ -187,6 +191,32 @@ defmodule RsolvHost.SidecarHostTest do
     test "refuses an engine that reports no runc component" do
       script(ok(docker_version([])), ok(docker_info()))
       assert check() == {:error, {:sidecar_host_unsupported, "runc:"}}
+    end
+
+    # moby (v26.0.0, v28.0.4) daemon/info.go reports "name=seccomp,profile=" <>
+    # seccompProfilePath, which setupSeccompProfile sets to "builtin" (the
+    # default), "unconfined", or a custom profile's file path.
+    for {options, result} <- [
+          {["name=apparmor,profile=default", "name=seccomp,profile=builtin", "name=cgroupns"],
+           {:ok, "arm64"}},
+          {["name=seccomp,profile=unconfined"],
+           {:error, {:sidecar_host_unsupported, "seccomp:unconfined"}}},
+          {["name=seccomp"], {:error, {:sidecar_host_unsupported, "seccomp:"}}},
+          {["name=seccomp,profile="], {:error, {:sidecar_host_unsupported, "seccomp:"}}},
+          {["name=seccomp,profile=default"],
+           {:error, {:sidecar_host_unsupported, "seccomp:default"}}},
+          {["name=seccomp,profile=/etc/docker/sc.json"],
+           {:error, {:sidecar_host_unsupported, "seccomp:/etc/docker/sc.json"}}},
+          {["name=apparmor,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}},
+          {["xname=seccomp,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}},
+          {["name=seccompx,profile=builtin"], {:error, {:sidecar_host_unsupported, "seccomp"}}}
+        ] do
+      @options options
+      @result result
+      test "SecurityOptions #{inspect(options)} is #{inspect(result)}" do
+        script(ok(docker_version()), ok(docker_info(%{"SecurityOptions" => @options})))
+        assert check() == @result
+      end
     end
 
     test "refuses an engine without seccomp" do
