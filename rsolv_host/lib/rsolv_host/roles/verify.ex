@@ -359,8 +359,9 @@ defmodule RsolvHost.Roles.Verify do
     end)
   end
 
-  # The one reader of the role's `deps` (`VerifyHooksBuildTest` holds every
-  # other function to it, with a literal key).
+  # The one reader of the role's `deps`; `VerifyHooksBuildTest` lints every
+  # other function into calling it with a literal key. The guard for a release
+  # is `known_deps/1`: what it drops, nothing can read.
   defp dep(ctx, key, default), do: Keyword.get(ctx.deps, key, default)
 
   # The ones set, for a callee that defaults what isn't passed.
@@ -408,7 +409,8 @@ defmodule RsolvHost.Roles.Verify do
       end
     end
   else
-    # A release keeps only the general deps, so no hook's key reaches its context.
+    # The guard: a release keeps only the general deps, so no hook's key
+    # reaches its context, however the code reads it.
     defp known_deps(given),
       do:
         Keyword.take(given, [
