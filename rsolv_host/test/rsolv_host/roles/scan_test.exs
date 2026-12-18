@@ -239,21 +239,21 @@ defmodule RsolvHost.Roles.ScanTest do
   describe "ci_workflows/1" do
     defp wf(name, bytes), do: %{"path" => ".github/workflows/" <> name, "bytes" => bytes}
 
-    test "accepts at most 16 files, 64 KiB each, 512 KiB in all" do
-      at_limit = for i <- 1..8, do: wf("w#{i}.yml", 64 * 1024)
-      assert Scan.ci_workflows(at_limit) == at_limit
-
-      sixteen = for i <- 1..16, do: wf("w#{i}.yaml", 0)
-      assert Scan.ci_workflows(sixteen) == sixteen
+    test "accepts up to 64 files, whatever their sizes: T24 bounds them with its own reasons" do
+      sixty_four = for i <- 1..64, do: wf("w#{i}.yaml", 0)
+      assert Scan.ci_workflows(sixty_four) == sixty_four
       assert Scan.ci_workflows([]) == []
+
+      # Over the platform's probe bounds (16 files, 64 KiB each, 512 KiB in all), relayed as is,
+      # so T24 can refuse ci_workflows_too_many / ci_workflows_too_large, not ci_workflows_unknown.
+      seventeen_large = for i <- 1..17, do: wf("w#{i}.yml", 64 * 1024 + 1)
+      assert Scan.ci_workflows(seventeen_large) == seventeen_large
+      huge = [wf("ci.yml", 10 * 1024 * 1024 * 1024)]
+      assert Scan.ci_workflows(huge) == huge
     end
 
-    test "a 17th file, a file over 64 KiB, or over 512 KiB in all is null" do
-      assert Scan.ci_workflows(for(i <- 1..17, do: wf("w#{i}.yml", 0))) == nil
-      assert Scan.ci_workflows([wf("ci.yml", 64 * 1024 + 1)]) == nil
-
-      over_total = [wf("a.yml", 1) | for(i <- 1..8, do: wf("w#{i}.yml", 64 * 1024))]
-      assert Scan.ci_workflows(over_total) == nil
+    test "a 65th file is null" do
+      assert Scan.ci_workflows(for(i <- 1..65, do: wf("w#{i}.yml", 0))) == nil
     end
 
     test "a malformed entry makes the whole listing null, never a shorter listing" do
