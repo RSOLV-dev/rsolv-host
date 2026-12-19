@@ -224,6 +224,19 @@ defmodule RsolvHost.Hostile.LifecycleTest do
     record = fn
       %{side: "red", sidecar_ids: [id]} = arg, tag ->
         state = docker!(["inspect", "-f", @state, id])
+
+        IO.puts(
+          "H8DBG hook #{tag} #{inspect(arg[:step])} #{inspect(arg[:check])} t=#{System.monotonic_time(:millisecond)} " <>
+            docker!([
+              "inspect",
+              "-f",
+              "{{.State.Status}} {{.State.ExitCode}} {{.State.FinishedAt}} {{.State.Pid}}",
+              id
+            ]) <>
+            " test=" <>
+            docker!(["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", arg.test_id])
+        )
+
         send(test, {:h8, {tag, arg[:step], arg[:check], state}})
         if tag == :after, do: send(test, {:h8_armed, armed(arg.test_id)})
         :ok
@@ -264,6 +277,12 @@ defmodule RsolvHost.Hostile.LifecycleTest do
         {"result", run.result, run.result == {:error, {:sidecar, :died}}}
       ])
 
+    IO.inspect({seen, armed, run.result, Map.keys(body), body["error"]},
+      label: "H8DBG seen",
+      limit: :infinity
+    )
+
+    IO.puts("H8DBG out:\n" <> to_string(run.out))
     %{run: run, wrong: wrong, seen: seen}
   end
 
@@ -626,7 +645,9 @@ defmodule RsolvHost.Hostile.LifecycleTest do
 
   defp contained!(%{canaries: c}, wrong) do
     before = Hostile.snapshot(c)
-    assert wrong.() == [], "not contained"
+    got = wrong.()
+    IO.inspect(got, label: "H8DBG wrong")
+    assert got == [], "not contained"
     Hostile.assert_unchanged!(c, before)
   end
 

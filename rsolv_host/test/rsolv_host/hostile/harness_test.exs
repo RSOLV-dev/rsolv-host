@@ -204,6 +204,10 @@ defmodule RsolvHost.Hostile.HarnessTest do
           exec: Hostile.weaken(network: "host")
         })
 
+      IO.puts(
+        "HARNDBG result=#{inspect(run.result)} body=#{inspect(run.body, limit: 20, printable_limit: 200)}\nHARNDBG out:\n#{run.out}"
+      )
+
       got =
         Hostile.probes!(run.probes["red"], [
           "abstract:rsolv-canary",

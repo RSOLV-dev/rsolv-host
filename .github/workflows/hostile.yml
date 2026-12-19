@@ -33,7 +33,18 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          mix test --warnings-as-errors --only hostile --max-cases 1 2>&1 | tee hostile-test.log
+          fails=0
+          mix test --warnings-as-errors --only hostile --max-cases 1 2>&1 | tee hostile-test.log || fails=$((fails+1))
+          for i in $(seq 1 25); do
+            echo "=== H8a iteration $i"
+            mix test test/rsolv_host/hostile/lifecycle_test.exs:42 --include hostile --max-cases 1 2>&1 | tee -a hostile-test.log || fails=$((fails+1))
+          done
+          for i in $(seq 1 8); do
+            echo "=== harness187 iteration $i"
+            mix test test/rsolv_host/hostile/harness_test.exs:187 --include hostile --max-cases 1 2>&1 | tee -a hostile-test.log || fails=$((fails+1))
+          done
+          echo "DIAG failures: $fails"
+          exit 1
       # A cancelled run: the harness's on_exit may not run, and its guardian
       # may be killed with the job; stop whatever state the harness recorded.
       - name: Stop any canaries left running
