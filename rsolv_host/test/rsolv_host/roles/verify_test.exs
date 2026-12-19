@@ -487,7 +487,7 @@ defmodule RsolvHost.Roles.VerifyTest do
 
       run(context)
 
-      removed = for {"docker", ["rm", "-f" | names], _} <- docker_calls(), do: names
+      removed = for {"docker", ["rm", "-f", "-v" | names], _} <- docker_calls(), do: names
       networks = for {"docker", ["network", "rm", net], _} <- docker_calls(), do: net
 
       id = &FakeExec.docker_id/1
@@ -1345,7 +1345,7 @@ defmodule RsolvHost.Roles.VerifyTest do
   defp event({"docker", ["network", "disconnect", _net, name], _}, rsolv_side, _ids),
     do: if(name == rsolv_side <> "-build", do: :disconnect)
 
-  defp event({"docker", ["rm", "-f" | ids], _}, _rsolv_side, {build, proxy, test}) do
+  defp event({"docker", ["rm", "-f", "-v" | ids], _}, _rsolv_side, {build, proxy, test}) do
     cond do
       ids == [build, proxy] -> :rm_build
       ids == [test] -> :rm_test
@@ -1653,7 +1653,7 @@ defmodule RsolvHost.Roles.VerifyTest do
         ids = Enum.map(unquote(names), &FakeExec.docker_id/1)
 
         sandbox([
-          {fn {"docker", ["rm", "-f" | removed], _} -> removed == ids end,
+          {fn {"docker", ["rm", "-f", "-v" | removed], _} -> removed == ids end,
            {:ok, %{status: 1, output: ""}}}
         ])
 

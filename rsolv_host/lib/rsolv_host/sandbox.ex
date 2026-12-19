@@ -827,9 +827,8 @@ defmodule RsolvHost.Sandbox do
     end)
   end
 
-  # A sidecar's VOLUME without its tmpfs would be an anonymous volume that
-  # outlives `rm -f`; without sidecars the call is host 0.2.2's.
-  defp rm(%{sidecars: sidecars}) when map_size(sidecars) == 0, do: ["rm", "-f"]
+  # `-v`: an image's VOLUME (the proxy's two, a sidecar's without its tmpfs)
+  # is an anonymous volume that would outlive `rm -f`.
   defp rm(_sbx), do: ["rm", "-f", "-v"]
 
   defp gone?(_exec, _id, 0), do: false

@@ -419,7 +419,7 @@ defmodule RsolvHost.Roles.VerifyBoundaryDockerTest do
 
       # Just before RED's TEST container is removed: its log driver, and how
       # much the Docker root's filesystem grew while it ran.
-      at_teardown = fn {"docker", ["rm", "-f", id] = args, opts} ->
+      at_teardown = fn {"docker", ["rm", "-f", "-v", id] = args, opts} ->
         {type, 0} =
           System.cmd("docker", ["inspect", "-f", "{{.HostConfig.LogConfig.Type}}", id])
 
@@ -441,7 +441,7 @@ defmodule RsolvHost.Roles.VerifyBoundaryDockerTest do
                String.ends_with?(name, "-red-test")
              end, started},
             # The first one-ID `rm -f` is RED's TEST (a BUILD's names its proxy too).
-            {fn {"docker", ["rm", "-f", _id], _} ->
+            {fn {"docker", ["rm", "-f", "-v", _id], _} ->
                :counters.add(single_removals, 1, 1)
                :counters.get(single_removals, 1) == 1
              end, at_teardown}

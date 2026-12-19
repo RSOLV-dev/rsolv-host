@@ -61,7 +61,7 @@ defmodule RsolvHost.KilledVm do
     id = String.trim(id)
 
     ExUnit.Callbacks.on_exit(fn ->
-      System.cmd("docker", ["rm", "-f", id], stderr_to_stdout: true)
+      System.cmd("docker", ["rm", "-f", "-v", id], stderr_to_stdout: true)
     end)
 
     id
