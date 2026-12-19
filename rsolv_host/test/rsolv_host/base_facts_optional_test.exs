@@ -244,6 +244,15 @@ defmodule RsolvHost.BaseFactsOptionalTest do
     for path <- @workflows, do: assert(%{type: :blob} = facts.paths[path])
   end
 
+  test "read/4 refuses a maximal, duplicate-heavy request by its count, quickly", %{tmp_dir: dir} do
+    paths = List.duplicate("a.txt", 4_000_000)
+    read = fn -> BaseFactsReader.read(dir, String.duplicate("0", 40), paths, optional: paths) end
+
+    {micros, result} = :timer.tc(read)
+    assert result == {:error, :too_many_touched_paths}
+    assert micros < 200_000, "#{micros} µs"
+  end
+
   describe "read/4 refuses a malformed optional set before any git" do
     test "an optional path that isn't requested, or isn't a list of them", %{tmp_dir: dir} do
       for optional <- [[".github/workflows/other.yml"], ".github/workflows/w1.yml", [nil], [1]] do
@@ -321,6 +330,7 @@ defmodule RsolvHost.BaseFactsOptionalTest do
   end
 
   describe "Verify.touched_answer/1, the role's check of the platform's answer" do
+    @wf_a ".github/workflows/a.yml"
     @pool ~w(src/a.js Gemfile .github/x.yml .github/workflows/ci.yml .github/workflows/b.yaml)
 
     property "never raises, and answers ok or an error" do
@@ -349,6 +359,57 @@ defmodule RsolvHost.BaseFactsOptionalTest do
                 {:ok, %{paths: paths, touched: touched, optional: optional}}
             ),
           else: assert(Verify.touched_answer(answer) == {:error, :invalid_touched_paths})
+      end
+    end
+
+    # A 16 MiB response (`Platform.call/5`'s cap) holds about 4 million short
+    # paths; list `--` over them would take hours. Counts come first.
+    test "refuses a maximal, duplicate-heavy, reversed answer by its count, quickly" do
+      paths = List.duplicate(".github/workflows/ci.yml", 4_000_000)
+
+      answer = %{
+        "paths" => paths,
+        "touched" => Enum.reverse(paths),
+        "optional" => paths
+      }
+
+      {micros, result} = :timer.tc(fn -> Verify.touched_answer(answer) end)
+      assert result == {:error, :too_many_touched_paths}
+      assert micros < 200_000, "#{micros} µs"
+    end
+
+    test "refuses a large reversed answer of distinct paths by its count, quickly" do
+      paths = for n <- 1..100_000, do: "src/f#{n}.js"
+      answer = %{"paths" => paths, "touched" => Enum.reverse(paths)}
+
+      {micros, result} = :timer.tc(fn -> Verify.touched_answer(answer) end)
+      assert result == {:error, :too_many_touched_paths}
+      assert micros < 200_000, "#{micros} µs"
+    end
+
+    test "refuses an answer at the path cap quickly, and any duplicate" do
+      paths = for n <- 1..4_096, do: "src/f#{n}.js"
+      wfs = for n <- 1..2_048, do: ".github/workflows/w#{n}.yml"
+      answer = %{"paths" => paths ++ wfs, "touched" => Enum.reverse(paths)}
+
+      {micros, result} =
+        :timer.tc(fn -> Verify.touched_answer(Map.put(answer, "optional", Enum.reverse(wfs))) end)
+
+      assert result == {:error, :too_many_touched_paths}
+      assert micros < 200_000, "#{micros} µs"
+
+      paths = Enum.take(paths, 2_048)
+      answer = %{"paths" => paths ++ wfs, "touched" => Enum.reverse(paths), "optional" => wfs}
+      {micros, result} = :timer.tc(fn -> Verify.touched_answer(answer) end)
+      assert {:ok, %{optional: ^wfs}} = result
+      assert micros < 200_000, "#{micros} µs"
+
+      for dup <- [
+            %{"paths" => ["a", "a"]},
+            %{"paths" => ["a", "b"], "touched" => ["a", "a"]},
+            %{"paths" => [@wf_a, "b"], "touched" => ["b"], "optional" => [@wf_a, @wf_a]}
+          ] do
+        assert Verify.touched_answer(dup) == {:error, :invalid_touched_paths}, inspect(dup)
       end
     end
 
