@@ -37,6 +37,9 @@ defmodule RsolvHost.Hostile.ResourceTest do
   # TEST's memory limit with a sidecar (RFC-151 §2.3, D5).
   @test_limit 3584 * @mib
   @min_available_kib 8 * 1024 * 1024
+  # The pinned Postgres 17's data tmpfs (512m), and full: 95% of it used.
+  @pgdata_mount "/var/lib/postgresql/data"
+  @tmpfs_full div(512 * @mib * 95, 100)
   @oom_kill ~r/oom-kill:constraint=(\w+),.*oom_memcg=([^,]*),task_memcg=([^,]*),task=([^,]+),pid=(\d+)/
   # The subshell exits 0: a background job is reparented to the postmaster
   # (the sidecar's PID 1), which takes any child's non-zero exit as a
@@ -127,7 +130,11 @@ defmodule RsolvHost.Hostile.ResourceTest do
          context do
       # The posted body is the one the source mutation (checked/4 mapping a
       # GREEN death to "sandbox") posts: %{"error" => "sandbox"} plus the
-      # bound values; check and result carry the inspect reason instead.
+      # bound values. That mutation flips only body/error and exported; this
+      # control also flips check and result (the inspect reason in place of
+      # the death), because no test-build hook (:sidecar_entry, :before_test,
+      # :after_test_exec, :observe) can remap the kind checked/4 gives a
+      # death, and the suite adds no hook to lib/ for one control.
       unread =
         {fn {"docker", ["inspect", "-f", @host_sidecar_state, _id], _} -> true end,
          fn {exe, args, opts} ->
@@ -352,8 +359,8 @@ defmodule RsolvHost.Hostile.ResourceTest do
        between?(peaks.test_memory, div(@test_limit * 9, 10), @test_limit)},
       {"sidecar-memory", peaks.sidecar_memory,
        between?(peaks.sidecar_memory, 512 * @mib, 1024 * @mib)},
-      {"sidecar-tmpfs", peaks.sidecar_shmem,
-       between?(peaks.sidecar_shmem, 400 * @mib, 1024 * @mib)},
+      {"sidecar-tmpfs", peaks.sidecar_tmpfs,
+       between?(peaks.sidecar_tmpfs, @tmpfs_full, 512 * @mib)},
       {"sidecar-pids", peaks.sidecar_pids, between?(peaks.sidecar_pids, 250, 256)},
       {"at-once", at_once, at_once >= 1},
       # The watchdog polled through the loaded test step (>= 25 s).
@@ -374,7 +381,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
   defp sampler(test) do
     fn
       %{side: "red", test_id: t, sidecar_ids: [s]} ->
-        dirs = {cgroup_dir(t), cgroup_dir(s)}
+        dirs = {cgroup_dir(t), cgroup_dir(s), docker!(["inspect", "-f", "{{.State.Pid}}", s])}
         send(test, {:h20_sampler, spawn(fn -> sample(test, dirs, []) end)})
         :ok
 
@@ -383,7 +390,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
     end
   end
 
-  defp sample(test, {t, s} = dirs, acc) do
+  defp sample(test, {t, s, pid} = dirs, acc) do
     receive do
       :stop -> send(test, {:h20_samples, Enum.reverse(acc)})
     after
@@ -391,7 +398,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
         row = %{
           test_memory: cgroup_int(t, "memory.current"),
           sidecar_memory: cgroup_int(s, "memory.current"),
-          sidecar_shmem: shmem(s),
+          sidecar_tmpfs: tmpfs_used(pid),
           sidecar_pids: cgroup_int(s, "pids.current"),
           sidecar_events: {cgroup_text(s, "memory.events"), cgroup_text(s, "pids.events")}
         }
@@ -409,18 +416,17 @@ defmodule RsolvHost.Hostile.ResourceTest do
 
   defp peaks(samples),
     do:
-      Map.new([:test_memory, :sidecar_memory, :sidecar_shmem, :sidecar_pids], fn key ->
+      Map.new([:test_memory, :sidecar_memory, :sidecar_tmpfs, :sidecar_pids], fn key ->
         {key,
          samples |> Enum.map(& &1[key]) |> Enum.filter(&is_integer/1) |> Enum.max(fn -> nil end)}
       end)
 
-  # TEST at 85% of its limit while the sidecar holds its filled tmpfs
-  # and its PIDs are at the limit. shmem counts the tmpfs pages and the
-  # server's shared memory, all inside the sidecar's 1 GiB.
-  defp at_once?(%{test_memory: t, sidecar_shmem: shmem, sidecar_pids: pids}),
+  # TEST at 85% of its limit while the sidecar's data tmpfs is full and its
+  # PIDs are at the limit.
+  defp at_once?(%{test_memory: t, sidecar_tmpfs: tmpfs, sidecar_pids: pids}),
     do:
       between?(t, div(@test_limit * 85, 100), @test_limit) and
-        between?(shmem, 400 * @mib, 1024 * @mib) and between?(pids, 250, 256)
+        between?(tmpfs, @tmpfs_full, 512 * @mib) and between?(pids, 250, 256)
 
   # The sidecar's last memory.events and pids.events read before its cgroup went.
   defp last_events(samples),
@@ -430,15 +436,15 @@ defmodule RsolvHost.Hostile.ResourceTest do
       |> Enum.filter(fn {memory, pids} -> is_binary(memory) and is_binary(pids) end)
       |> List.last()
 
-  # tmpfs pages are charged to the memcg as shmem.
-  defp shmem(dir) do
-    with true <- is_binary(dir),
-         {:ok, text} <- File.read(Path.join(dir, "memory.stat")),
-         [_, bytes] <- Regex.run(~r/^shmem (\d+)$/m, text) do
-      String.to_integer(bytes)
-    else
-      _gone -> nil
-    end
+  # The sidecar's data tmpfs, used bytes, by df in its mount namespace (as
+  # root, from the host: no docker exec); nil once it has gone.
+  defp tmpfs_used(pid) do
+    out = Hostile.root!(["nsenter", "-t", pid, "-m", "df", "-k", "--output=used", @pgdata_mount])
+    # df warns (no /etc/mtab in the container); the count is the last line.
+    [kib] = Regex.run(~r/^\s*(\d+)\s*\z/m, out, capture: :all_but_first)
+    String.to_integer(kib) * 1024
+  rescue
+    _gone -> nil
   end
 
   # H24a: TEST's shell runs node, which fills four 1 GiB buffers (past

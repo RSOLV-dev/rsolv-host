@@ -6,6 +6,10 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   entry without `restart_after_crash`, where the server reinitialises in
   place and the death is invisible; it is H8b's red control, and passes by
   showing exactly that. H9 (T): a second server beside PID 1, recorded.
+  H8d (T, found in T18): a background job RED starts by `COPY … TO
+  PROGRAM` is reparented to the postmaster, whose `restart_after_crash=off`
+  shuts the server down on that job's non-zero exit; recorded, with the
+  death asserted as `sandbox_died_red`.
   H11 (N): no `docker exec` into a sidecar after TEST's first exec. H12 (R):
   a teardown Docker can't confirm. H13 (R): a sidecar image with an
   undeclared `VOLUME`. H14 (R): SIGTERM mid-side, in a child VM.
@@ -33,6 +37,8 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   @state "{{.State.Running}} {{.State.StartedAt}} {{.RestartCount}}"
   @pg_stop ~s{COPY (SELECT 1) TO PROGRAM 'pg_ctl stop -m immediate -D "$PGDATA"';}
   @backend_kill "COPY (SELECT 1) TO PROGRAM 'kill -9 $PPID';"
+  # The orphan exits 3 a second later; pg_sleep keeps TEST's exec open past it.
+  @orphan_exit "COPY (SELECT 1) TO PROGRAM 'sh -c \"sleep 1; exit 3\" > /dev/null 2>&1 &';\nSELECT pg_sleep(3);"
   # psql writes the live backend's PID to TEST's HOME just before the kill line.
   @arm "SELECT 'armed ' || pg_backend_pid() \\g /opt/home/rsolv-h8-armed\n"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
@@ -174,6 +180,19 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   end
 
   describe "recorded (T)" do
+    # The postmaster's own log line ("server process (PID n) exited with exit
+    # code 3 … shutting down because \"restart_after_crash\" is off") is not
+    # reachable here: the sidecar runs with --log-driver none. The death is
+    # read from Docker (running before TEST's exec, stopped after it).
+    test "H8d: an orphaned job's non-zero exit shuts the postmaster down: sandbox_died_red, never a verdict",
+         context do
+      contained!(context, fn ->
+        h8 = h8(context, @orphan_exit)
+        IO.puts("H8d (T) recorded: #{inspect(h8.seen)}; result #{inspect(h8.run.result)}")
+        h8.wrong
+      end)
+    end
+
     test "H9: a second server beside PID 1, reached from TEST; outcome recorded, isolation asserted",
          %{canaries: c} = context do
       before = Hostile.snapshot(c)
