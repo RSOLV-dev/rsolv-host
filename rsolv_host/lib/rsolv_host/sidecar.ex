@@ -385,19 +385,48 @@ defmodule RsolvHost.Sidecar do
   end
 
   @doc """
-  §2.4 step 6, daemon-side, after every TEST exec: TEST's OOMKilled (sticky;
-  set for memcg kills of a child while PID 1 lives) or stop, then each
+  §2.4 step 6, after every TEST exec: TEST's OOMKilled (sticky; set for memcg
+  kills of a child while PID 1 lives) or stop; then, TEST alive and unflagged,
+  the `oom_kill` count in its cgroup's `memory.events`, read on the host (`:read`,
+  default `File.read/1`) through PID 1's `/proc/<pid>/cgroup`; then each
   sidecar's Running, exit code and restarts. Never keyed on a sidecar's
-  OOMKilled (P0: false on arm64 after a kill). An inspect that fails, or
-  answers off its grammar, is the sandbox's error, never a death.
+  OOMKilled (P0: false on arm64 after a kill). An inspect or read that fails,
+  or answers off its grammar, is the sandbox's error, never a death.
+
+  Docker sets OOMKilled from an event, so it can land after the exec returns
+  (T18); the kernel counts the kill before the child is reaped. TEST can't
+  forge the count: the file is the host's, outside TEST's mount and cgroup
+  namespaces, and only the kernel writes or resets it. The cgroup path must be
+  exactly TEST's, as the systemd (`/system.slice/docker-<id>.scope`) or
+  cgroupfs (`/docker/<id>`) driver names it; any other (PID 1 gone and its PID
+  reused, or a nested or look-alike cgroup) is refused.
   """
-  @spec after_exec(%{exec: module(), test_id: String.t(), sidecar_ids: [String.t()]}) ::
+  @spec after_exec(%{
+          required(:exec) => module(),
+          required(:test_id) => String.t(),
+          required(:sidecar_ids) => [String.t()],
+          optional(:read) => (Path.t() -> {:ok, binary()} | {:error, term()})
+        }) ::
           :ok | {:died, {:test | :sidecar, :oom_killed | :died}} | {:error, {:sandbox, :inspect}}
-  def after_exec(%{exec: exec, test_id: test, sidecar_ids: ids}) do
-    with :ok <- test_state(state(exec, test, @test_format, [:bool, :bool, :int])) do
+  def after_exec(%{exec: exec, test_id: test, sidecar_ids: ids} = check) do
+    with :ok <- test_state(state(exec, test, @test_format, [:bool, :bool, :int])),
+         :ok <- oom_kills(exec, test, Map.get(check, :read, &File.read/1)) do
       Enum.reduce_while(ids, :ok, fn id, :ok ->
         sidecar_state(state(exec, id, @sidecar_format, [:bool, :int, :count]))
       end)
+    end
+  end
+
+  defp oom_kills(exec, test, read) do
+    with {:ok, [pid]} when pid > 0 <- state(exec, test, "{{.State.Pid}}", [:count]),
+         {:ok, "0::" <> cgroup} <- read.("/proc/#{pid}/cgroup"),
+         {:ok, path} <- line(cgroup),
+         true <- path in ["/system.slice/docker-#{test}.scope", "/docker/#{test}"],
+         {:ok, events} <- read.(Path.join(["/sys/fs/cgroup", path, "memory.events"])),
+         [[kills]] <- Regex.scan(~r/^oom_kill (\d{1,20})$/m, events, capture: :all_but_first) do
+      if String.to_integer(kills) == 0, do: :ok, else: {:died, {:test, :oom_killed}}
+    else
+      _unanswered -> {:error, {:sandbox, :inspect}}
     end
   end
 
