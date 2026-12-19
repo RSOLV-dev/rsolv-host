@@ -1,0 +1,55 @@
+name: hostile
+# RFC-151 §7 hostile suite (plan T13 H-C8): `mix test --only hostile`, one case
+# at a time, on both architectures, against the host canaries
+# (rsolv_host/scripts/hostile-canaries.sh, run by the harness with sudo) and
+# this job's own GHA service container `canary` on 18090. Called by ci.yml,
+# so CI Success needs it.
+on: { workflow_call: {} }
+permissions: {}
+jobs:
+  hostile:
+    strategy:
+      fail-fast: false
+      matrix: { runner: [ubuntu-24.04, ubuntu-24.04-arm] }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions: { contents: read }
+    defaults: { run: { working-directory: rsolv_host } }
+    services:
+      canary:
+        image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+        ports: ["18090:80"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with: { otp-version: "29.0.4", elixir-version: "1.20.2", version-type: strict }
+      - name: Canary tools (dnsmasq, socat, dig)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends dnsmasq-base socat bind9-dnsutils
+      - run: mix deps.get
+      - name: mix test --only hostile --max-cases 1
+        shell: bash
+        run: |
+          set -o pipefail
+          mix test --warnings-as-errors --only hostile --max-cases 1 2>&1 | tee hostile-test.log
+      # A cancelled run: the harness's on_exit may not run, and its guardian
+      # may be killed with the job; stop whatever state the harness recorded.
+      - name: Stop any canaries left running
+        if: always()
+        shell: bash
+        run: |
+          status=0
+          for d in /tmp/rsolv-canaries-*/; do
+            [ -f "$d/hostile-canaries.sh" ] || continue
+            sudo -n bash "$d/hostile-canaries.sh" stop "${d%/}" || status=1
+          done
+          exit "$status"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hostile-test-log-${{ matrix.runner }}
+          path: rsolv_host/hostile-test.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,2 +1,2 @@
 {:ok, _registry} = RsolvHost.FakeExec.start()
-ExUnit.start(exclude: [:docker])
+ExUnit.start(exclude: [:docker, :hostile])

@@ -147,10 +147,13 @@ jobs:
           viewer=$(gh api graphql -f query='{viewer{login databaseId}}' --jq .data.viewer)
           echo "viewer: $viewer"
           test "$(jq -r .databaseId <<<"$viewer")" = 41898282
+  hostile:
+    permissions: { contents: read }
+    uses: ./.github/workflows/hostile.yml
   ci-success:
     name: CI Success
     if: always()
-    needs: [gitleaks, workflow-lint, core, host, package, viewer]
+    needs: [gitleaks, workflow-lint, core, host, hostile, package, viewer]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
