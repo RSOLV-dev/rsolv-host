@@ -103,9 +103,9 @@ defmodule RsolvHost.Sidecar do
       "PGHOST" => "127.0.0.1",
       "PGPORT" => Integer.to_string(port),
       "PGUSER" => user,
-      # Measured 2026-12-15: an absolute /usr/bin/pg_dump (pg_wrapper) with PGHOST set picks
-      # the newest client whatever PATH says; PGCLUSTER pins it to the server's major.
-      "PGCLUSTER" => "#{m}/127.0.0.1:#{port}",
+      # The PATH prepend is what pins a bare name's client to the server's major.
+      # /usr/bin/<tool> (pg_wrapper) runs the newest client whatever this env
+      # says: it reads PGCLUSTER only without PGHOST (RFC-151 §3.4 residual).
       "PATH" => "/usr/lib/postgresql/#{m}/bin:" <> path
     }
 
