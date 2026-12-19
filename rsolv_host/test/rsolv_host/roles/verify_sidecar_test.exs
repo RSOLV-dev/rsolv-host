@@ -471,7 +471,7 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
 
       for env <- test_envs do
         assert "DATABASE_URL=postgres://postgres@127.0.0.1:5432" in env
-        assert "PGCLUSTER=17/127.0.0.1:5432" in env
+        refute Enum.any?(env, &String.starts_with?(&1, "PGCLUSTER="))
         assert ("PATH=/usr/lib/postgresql/17/bin:" <> @path) in env
         assert "RAILS_ENV=test" in env
       end

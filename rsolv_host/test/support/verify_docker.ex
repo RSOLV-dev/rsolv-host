@@ -17,6 +17,8 @@ defmodule RsolvHost.VerifyDocker do
   alias RsolvHost.{Exec, FakeExec, Oidc, Platform}
   alias RsolvHost.Roles.Verify
 
+  # Recompiled when the pin moves, so a stale build never tests the old image.
+  @external_resource Path.expand("../../config/config.exs", __DIR__)
   @sandbox_image (fn ->
                     config = File.read!(Path.expand("../../config/config.exs", __DIR__))
                     [_, image] = Regex.run(~r/sandbox_image:\s*"([^"]+)"/, config)
@@ -24,6 +26,10 @@ defmodule RsolvHost.VerifyDocker do
                   end).()
 
   @run_id "0b0e5f7c-7d3c-4d8e-9a55-3f6f1b0c2a11"
+
+  @doc "The sandbox image `config/config.exs` pins (test.exs replaces it with a placeholder)."
+  @spec sandbox_image() :: String.t()
+  def sandbox_image, do: @sandbox_image
 
   @doc "The shell harness: `vendor/bin/phpunit SCRIPT` runs SCRIPT with /bin/sh."
   @spec harness() :: binary()
