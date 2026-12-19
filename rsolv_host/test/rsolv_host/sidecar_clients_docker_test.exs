@@ -138,9 +138,7 @@ defmodule RsolvHost.SidecarClientsDockerTest do
         # Alpine's pg_dump to the Debian pin (its \restrict lines included).
         ok!(sbx, env, ["createdb", "-h", "127.0.0.1", "alpine"])
 
-        ok!(sbx, env, ["psql", "-v", "ON_ERROR_STOP=1", "-d", "alpine", "-f", "-"],
-          input: File.read!(@alpine_dump)
-        )
+        ok!(sbx, env, ["psql", "-v", "ON_ERROR_STOP=1", "-d", "alpine", "-f", "/work/alpine.sql"])
 
         assert ok!(sbx, env, ["psql", "-At", "-d", "alpine", "-c", "SELECT count(*) FROM posts"]) ==
                  "0\n"
@@ -171,6 +169,8 @@ defmodule RsolvHost.SidecarClientsDockerTest do
     assert Sidecar.pull(svc, e, arch, Exec) == :ok
     copy = Path.join(dir, "work")
     File.mkdir_p!(copy)
+    # TEST's /work: Sandbox.exec's stdin stays open, so a file psql reads to EOF goes here.
+    File.cp!(@alpine_dump, Path.join(copy, "alpine.sql"))
 
     {:ok, sbx} =
       Sandbox.start(
