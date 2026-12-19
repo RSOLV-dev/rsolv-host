@@ -739,12 +739,31 @@ defmodule RsolvHost.Hostile do
   bash lines run in TEST, and the JUnit report is written after both, one
   passing case (`:pass`, the default) or one failing (`:fail`). Also
   `services` (default: one Postgres 17 on 5432, alias `postgres`), `deps`
-  (the role's, T10b's hooks), `test_prepare` (plan argvs) and `exec`
-  (FakeExec rules before the real exec, e.g. `weaken/1`). Answers
+  (the role's, T10b's hooks), `test_prepare` (plan argvs), `exec`
+  (FakeExec rules before the real exec, e.g. `weaken/1`) and `answers`
+  (`VerifyDocker.verify/4`'s platform answers). Answers
   `%{result:, body:, out:, probes: %{"red" => …, "green" => …}}`.
   """
   @spec run_v3(map(), map()) :: map()
-  def run_v3(%{tmp_dir: dir}, spec) do
+  def run_v3(ctx, spec) do
+    {context, change, plan} = prepare_v3(ctx, spec)
+
+    run =
+      VerifyDocker.verify(context, change, plan,
+        deps: Map.get(spec, :deps, []),
+        exec: Map.get(spec, :exec, []),
+        answers: Map.get(spec, :answers, %{})
+      )
+
+    Map.put(run, :probes, outputs(run.out))
+  end
+
+  @doc """
+  `run_v3/2`'s checkout, change and plan, for a case that runs the role
+  itself (H14, in a child VM): `{context, change, plan}`.
+  """
+  @spec prepare_v3(map(), map()) :: {map(), list(), map()}
+  def prepare_v3(%{tmp_dir: dir}, spec) do
     red = side_script("red", Map.get(spec, :red, %{}))
     green = side_script("green", Map.get(spec, :green, Map.get(spec, :red, %{})))
 
@@ -778,13 +797,7 @@ defmodule RsolvHost.Hostile do
         }
       })
 
-    run =
-      VerifyDocker.verify(context, change, plan,
-        deps: Map.get(spec, :deps, []),
-        exec: Map.get(spec, :exec, [])
-      )
-
-    Map.put(run, :probes, outputs(run.out))
+    {context, change, plan}
   end
 
   @doc "One plan service of `major`, on 5432, aliased `postgres`."
