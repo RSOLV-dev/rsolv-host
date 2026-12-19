@@ -39,6 +39,9 @@ defmodule RsolvHost.BaseFactsReader do
   # RsolvCore.BaseFacts' caps per file.
   @max_blob_bytes 5 * 1024 * 1024
   @max_attributes_bytes 1024 * 1024
+  # RsolvCore.BaseFacts' cap on paths, ancestors included: a request of more
+  # can't be answered, so it's refused by its length, before any set work.
+  @max_paths 4_096
   # The platform takes at most 7 MiB of canonical JSON (Rsolv.Runners.Verify),
   # and content travels as base64, so no more than this can fit.
   @max_content_bytes div(7 * 1024 * 1024 * 3, 4)
@@ -65,20 +68,25 @@ defmodule RsolvHost.BaseFactsReader do
 
   @doc """
   Base facts for `paths` at `base_sha`, from the checkout at `dir` (absolute),
-  whose `HEAD` must be `base_sha`. Options: `:exec`, and `:budget_ms`, the
-  whole read's deadline (5 minutes by default).
+  whose `HEAD` must be `base_sha`. Options: `:exec`; `:budget_ms`, the
+  whole read's deadline (5 minutes by default); and `:optional`, paths of
+  `paths` (RFC-151 §5.2: the platform's workflow probes) dropped, all of
+  them, when the content would otherwise be over budget, with the ancestors
+  and `.gitattributes` no remaining path needs: the facts are then those of
+  `paths -- optional`. Still over, the read is `base_facts_too_large`.
   """
   @spec read(Path.t(), String.t(), term(), keyword()) :: {:ok, BaseFacts.t()} | {:error, error()}
   def read(dir, base_sha, paths, opts \\ []) do
-    with {:ok, required} <- required(paths),
+    with :ok <- counted([paths, Keyword.get(opts, :optional, [])]),
+         {:ok, required} <- required(paths),
+         {:ok, optional} <- optional(paths, Keyword.get(opts, :optional, [])),
          {:ok, git_dir} <- git_dir(dir),
          {:ok, git} <- git(),
          deadline = now() + Keyword.get(opts, :budget_ms, @budget_ms),
          run = runner(Keyword.get_lazy(opts, :exec, &RsolvHost.exec/0), git, git_dir, deadline),
          {:ok, ^base_sha} <- head(run),
          {:ok, walked} <- walk(run, base_sha, required),
-         reads = reads(walked),
-         :ok <- budget(reads),
+         {:ok, walked, reads} <- fit(walked, paths, optional),
          {:ok, contents} <- contents(run, reads) do
       {:ok, facts(base_sha, walked, contents)}
     else
@@ -100,6 +108,55 @@ defmodule RsolvHost.BaseFactsReader do
   end
 
   defp required(_paths), do: {:error, :invalid_touched_paths}
+
+  @doc "The most paths a read takes (`RsolvCore.BaseFacts`' cap, ancestors included)."
+  @spec max_paths() :: pos_integer()
+  def max_paths, do: @max_paths
+
+  @doc """
+  `:ok` when each of `lists` that is a list has at most `max_paths/0`
+  elements; otherwise `too_many_touched_paths`. Linear, so it runs before any
+  check that compares lists.
+  """
+  @spec counted([term()]) :: :ok | {:error, :too_many_touched_paths}
+  def counted(lists) do
+    if Enum.any?(lists, &(is_list(&1) and length(&1) > @max_paths)),
+      do: {:error, :too_many_touched_paths},
+      else: :ok
+  end
+
+  defp optional(paths, optional) when is_list(optional) do
+    if MapSet.subset?(MapSet.new(optional), MapSet.new(paths)),
+      do: {:ok, optional},
+      else: {:error, :invalid_touched_paths}
+  end
+
+  defp optional(_paths, _optional), do: {:error, :invalid_touched_paths}
+
+  # Over budget, the walk is cut to what `paths -- optional` would have
+  # walked: its facts, and the listings of its paths' parents.
+  defp fit(walked, paths, optional) do
+    reads = reads(walked)
+
+    with {:error, :base_facts_too_large} <- budget(reads),
+         false <- optional == [] do
+      dropped = MapSet.new(optional)
+      {:ok, required} = paths |> Enum.reject(&(&1 in dropped)) |> BaseFacts.required_paths()
+      parents = MapSet.new(required, &parent/1)
+
+      walked = %{
+        walked
+        | facts: Map.take(walked.facts, required),
+          listings: Map.filter(walked.listings, fn {dir, _} -> dir in parents end)
+      }
+
+      reads = reads(walked)
+      with :ok <- budget(reads), do: {:ok, walked, reads}
+    else
+      :ok -> {:ok, walked, reads}
+      true -> {:error, :base_facts_too_large}
+    end
+  end
 
   # A gitfile or a symlink would point git at a repository outside the checkout.
   defp git_dir(dir) do
