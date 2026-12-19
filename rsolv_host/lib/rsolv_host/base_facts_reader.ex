@@ -39,6 +39,9 @@ defmodule RsolvHost.BaseFactsReader do
   # RsolvCore.BaseFacts' caps per file.
   @max_blob_bytes 5 * 1024 * 1024
   @max_attributes_bytes 1024 * 1024
+  # RsolvCore.BaseFacts' cap on paths, ancestors included: a request of more
+  # can't be answered, so it's refused by its length, before any set work.
+  @max_paths 4_096
   # The platform takes at most 7 MiB of canonical JSON (Rsolv.Runners.Verify),
   # and content travels as base64, so no more than this can fit.
   @max_content_bytes div(7 * 1024 * 1024 * 3, 4)
@@ -74,7 +77,8 @@ defmodule RsolvHost.BaseFactsReader do
   """
   @spec read(Path.t(), String.t(), term(), keyword()) :: {:ok, BaseFacts.t()} | {:error, error()}
   def read(dir, base_sha, paths, opts \\ []) do
-    with {:ok, required} <- required(paths),
+    with :ok <- counted([paths, Keyword.get(opts, :optional, [])]),
+         {:ok, required} <- required(paths),
          {:ok, optional} <- optional(paths, Keyword.get(opts, :optional, [])),
          {:ok, git_dir} <- git_dir(dir),
          {:ok, git} <- git(),
@@ -105,8 +109,26 @@ defmodule RsolvHost.BaseFactsReader do
 
   defp required(_paths), do: {:error, :invalid_touched_paths}
 
+  @doc "The most paths a read takes (`RsolvCore.BaseFacts`' cap, ancestors included)."
+  @spec max_paths() :: pos_integer()
+  def max_paths, do: @max_paths
+
+  @doc """
+  `:ok` when each of `lists` that is a list has at most `max_paths/0`
+  elements; otherwise `too_many_touched_paths`. Linear, so it runs before any
+  check that compares lists.
+  """
+  @spec counted([term()]) :: :ok | {:error, :too_many_touched_paths}
+  def counted(lists) do
+    if Enum.any?(lists, &(is_list(&1) and length(&1) > @max_paths)),
+      do: {:error, :too_many_touched_paths},
+      else: :ok
+  end
+
   defp optional(paths, optional) when is_list(optional) do
-    if optional -- paths == [], do: {:ok, optional}, else: {:error, :invalid_touched_paths}
+    if MapSet.subset?(MapSet.new(optional), MapSet.new(paths)),
+      do: {:ok, optional},
+      else: {:error, :invalid_touched_paths}
   end
 
   defp optional(_paths, _optional), do: {:error, :invalid_touched_paths}
@@ -118,7 +140,8 @@ defmodule RsolvHost.BaseFactsReader do
 
     with {:error, :base_facts_too_large} <- budget(reads),
          false <- optional == [] do
-      {:ok, required} = BaseFacts.required_paths(paths -- optional)
+      dropped = MapSet.new(optional)
+      {:ok, required} = paths |> Enum.reject(&(&1 in dropped)) |> BaseFacts.required_paths()
       parents = MapSet.new(required, &parent/1)
 
       walked = %{

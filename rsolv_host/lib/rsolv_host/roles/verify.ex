@@ -301,18 +301,17 @@ defmodule RsolvHost.Roles.Verify do
   RFC-151 lacks it) and the workflow probes the base-facts reader may drop
   (`optional`, none when absent). Both must be within `paths`, and no
   `optional` path may be touched or anything but a workflow file, so a
-  touched path is always read.
+  touched path is always read. No list may repeat a path or hold more than
+  `BaseFactsReader.max_paths/0` (`too_many_touched_paths`, checked first).
   """
   @spec touched_answer(term()) ::
           {:ok, %{paths: list(), touched: list(), optional: list()}}
-          | {:error, :invalid_touched_paths | :malformed_response}
+          | {:error, :invalid_touched_paths | :too_many_touched_paths | :malformed_response}
   def touched_answer(%{"paths" => paths} = answer) when is_list(paths) do
     case {Map.get(answer, "touched", paths), Map.get(answer, "optional", [])} do
       {touched, optional} when is_list(touched) and is_list(optional) ->
-        if touched -- paths == [] and optional -- paths == [] and
-             Enum.all?(optional, &(Scan.workflow_path?(&1) and &1 not in touched)),
-           do: {:ok, %{paths: paths, touched: touched, optional: optional}},
-           else: {:error, :invalid_touched_paths}
+        with :ok <- BaseFactsReader.counted([paths, touched, optional]),
+             do: answer_sets(paths, touched, optional)
 
       _malformed ->
         {:error, :malformed_response}
@@ -321,9 +320,21 @@ defmodule RsolvHost.Roles.Verify do
 
   def touched_answer(_malformed), do: {:error, :malformed_response}
 
+  # Counted first, so the sets are built from at most 4,096 paths each.
+  defp answer_sets(paths, touched, optional) do
+    [all, hit, opt] = sets = Enum.map([paths, touched, optional], &MapSet.new/1)
+    unique? = Enum.map(sets, &MapSet.size/1) == Enum.map([paths, touched, optional], &length/1)
+
+    if unique? and MapSet.subset?(hit, all) and MapSet.subset?(opt, all) and
+         MapSet.disjoint?(opt, hit) and Enum.all?(optional, &Scan.workflow_path?/1),
+       do: {:ok, %{paths: paths, touched: touched, optional: optional}},
+       else: {:error, :invalid_touched_paths}
+  end
+
   # The platform can neither leave a changed path out of `touched` nor pass
   # it off as optional: either way its base wasn't required.
   defp touched(plan, touched) do
+    touched = MapSet.new(touched)
     if Enum.all?(plan.change_set, &(&1.path in touched)), do: :ok, else: {:error, :invalid_plan}
   end
 
