@@ -154,7 +154,6 @@ defmodule RsolvHost.SidecarTest do
              "PGHOST" => "127.0.0.1",
              "PGPORT" => "5433",
              "PGUSER" => "postgres",
-             "PGCLUSTER" => "17/127.0.0.1:5433",
              "PATH" => "/usr/lib/postgresql/17/bin:/opt/home/.local/share/mise/shims:/usr/bin"
            }
   end

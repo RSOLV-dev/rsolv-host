@@ -33,6 +33,7 @@ defmodule RsolvHost.SidecarClientsDockerTest do
   @alpine_dump Path.expand("../fixtures/postgres/pg16_alpine_structure.sql", __DIR__)
   @external_resource @alpine_dump
   @wrapped ~w(psql pg_dump pg_restore createdb dropdb)
+  @newest Enum.max(Sidecars.majors("postgres"))
 
   setup do: VerifyDocker.unique_tmp_dir()
 
@@ -120,13 +121,14 @@ defmodule RsolvHost.SidecarClientsDockerTest do
       ok!(sbx, env, ["pg_restore", "-h", "127.0.0.1", "-d", "r2", "/tmp/a.dump"])
       assert ok!(sbx, env, ["psql", "-At", "-d", "r2", "-c", "SELECT to_regclass('t')"]) == "t\n"
 
-      # pg_wrapper: with no env these diverge (plan §0 item 3); under the host env
-      # each /usr/bin entry point must run the server's major.
       for tool <- @wrapped do
-        out = ok!(sbx, env, ["/usr/bin/" <> tool, "--version"])
+        # The guarantee: the PATH prepend makes a bare name run the server's major.
+        assert_client(ok!(sbx, env, [tool, "--version"]), tool, major)
 
-        assert out =~ ~r/\A#{tool} \(PostgreSQL\) #{major}\.\d+(?: \([^()\n]*\))?\n\z/,
-               "/usr/bin/#{tool} under the host env on #{major}: #{inspect(out)}"
+        # The RFC §3.4 residual: pg_wrapper reads PGCLUSTER only when PGHOST is
+        # unset, and always runs the newest psql, so under the host env every
+        # /usr/bin entry point runs the newest client, whatever the server.
+        assert_client(ok!(sbx, env, ["/usr/bin/" <> tool, "--version"]), tool, @newest)
       end
 
       ok!(sbx, env, ["/usr/bin/createdb", "-h", "127.0.0.1", "x"])
@@ -197,6 +199,11 @@ defmodule RsolvHost.SidecarClientsDockerTest do
     sbx = Sandbox.record_sidecar(sbx, sidecar_name, id)
     {:ok, path} = Sidecar.test_path(Exec, sbx.ids.sandbox)
     {sbx, Sidecar.test_env(svc, path)}
+  end
+
+  defp assert_client(out, tool, major) do
+    assert out =~ ~r/\A#{tool} \(PostgreSQL\) #{major}\.\d+(?: \([^()\n]*\))?\n\z/,
+           "#{tool} --version, expected client #{major}: #{inspect(out)}"
   end
 
   defp ok!(sbx, env, argv, opts \\ []) do
