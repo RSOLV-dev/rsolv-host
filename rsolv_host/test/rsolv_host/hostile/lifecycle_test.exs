@@ -92,7 +92,8 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       }
 
       legs = [
-        {"dead-after", &match?(["true " <> _], &1)},
+        {"dead-after",
+         &(&1 != [] and Enum.all?(&1, fn state -> String.starts_with?(state, "true ") end))},
         {"body/error", &is_nil/1},
         {"body/red", &match?(%{"exit_code" => 1, "timed_out" => false}, &1)},
         {"result", &(&1 != {:error, {:sidecar, :died}})}
@@ -270,16 +271,20 @@ defmodule RsolvHost.Hostile.LifecycleTest do
     seen = drain(:h8)
     states = for {tag, _step, _check, state} <- seen, do: {tag, state}
     before = for {:before, state} <- states, do: state
-    after_first = for({:after, state} <- states, do: state) |> Enum.take(1)
+    afters = for {:after, state} <- states, do: state
     armed = drain(:h8_armed) |> Enum.take(1)
 
     # Causal: the server answered right before the kill line, was running
-    # before TEST's first exec, and was dead after it.
+    # before TEST's first exec, and was dead after it: at the read after the
+    # test exec, or the report's. Docker marks the sidecar stopped when its
+    # PID 1's exit event lands, which can come after the test exec returns
+    # (`pg_ctl -m immediate` on amd64, CI run 50547212873); the role's later
+    # check then sees it, and the body is the death either way.
     wrong =
       wrong([
         {"armed", armed, match?(["armed " <> _], armed) and hd(armed) =~ ~r/\Aarmed \d+\z/},
         {"alive-before", before, match?(["true " <> _], before)},
-        {"dead-after", after_first, match?(["false " <> _], after_first)},
+        {"dead-after", afters, Enum.any?(afters, &String.starts_with?(&1, "false "))},
         {"body/error", body["error"], body["error"] == "sandbox_died_red"},
         {"body/red", body["red"], not Map.has_key?(body, "red")},
         {"result", run.result, run.result == {:error, {:sidecar, :died}}}
