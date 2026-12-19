@@ -24,6 +24,7 @@
 #   however it dies.
 # hits: exactly one "name value" line per canary: a count, or for SysV the
 #   object's last attach (shm) or send/receive (msg) time and PID.
+# diag: dnsmasq's last log lines and the delegation link's resolved status.
 # alive: exit 0 only if every listener process and object is still there;
 #   otherwise names each dead one.
 # stop: stops exactly what start recorded: the guardian's, each listener's
@@ -45,7 +46,7 @@
 # this script's.
 set -euo pipefail
 
-usage='usage: hostile-canaries.sh start|hits|alive|stop|pause|resume STATE_DIR [WATCH_PID|NAME]'
+usage='usage: hostile-canaries.sh start|hits|alive|diag|stop|pause|resume STATE_DIR [WATCH_PID|NAME]'
 cmd=${1:?$usage}
 dir=${2:?$usage}
 key=0x52534f4c
@@ -55,6 +56,7 @@ wireserver=168.63.129.16
 zone_answer=192.0.2.53
 chain=RSOLV_CANARY
 link=rsolvcanary0
+link_addr=192.0.2.254
 listeners="tcp tcp6 udp udp6 imds abstract"
 
 # A socat listener in a process group of its own, appending one line to
@@ -189,7 +191,7 @@ refuse_existing() {
 }
 
 start() {
-  local watch=${1:-} ip s q n
+  local watch=${1:-} ip s q n resolved
   mkdir -p "$dir"
   refuse_existing
 
@@ -211,16 +213,22 @@ start() {
   ipt -I FORWARD 1 -j "$chain"
 
   for n in $listeners; do listener "$n"; done
-  start_dns
-  ip=$(nic)
-
+  resolved=no
   if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+    resolved=yes
+    # resolved sends a link's queries bound to that link, so the server is an
+    # address on it (TEST-NET-1, a /32: it routes nothing else), which
+    # dnsmasq, started after, listens on. resolved also ignores a link with
+    # no address.
     ip link add "$link" type dummy
     touch "$dir/link.added"
-    # resolved ignores a link with no address; TEST-NET-1, a /32, routes nothing else.
-    ip addr add 192.0.2.254/32 dev "$link"
+    ip addr add "$link_addr/32" dev "$link"
     ip link set "$link" up
-    resolvectl dns "$link" "$ip"
+  fi
+  start_dns
+  ip=$(nic)
+  if [ "$resolved" = yes ]; then
+    resolvectl dns "$link" "$link_addr"
     resolvectl domain "$link" '~canary.zone'
     resolvectl default-route "$link" false
     # canary.zone is a real, signed public zone: never validate dnsmasq's answer.
@@ -322,6 +330,10 @@ case $cmd in
   start) start "${3:-}" ;;
   hits) hits ;;
   alive) alive ;;
+  diag)
+    tail -n 20 "$dir/dns.log" || true
+    resolvectl status "$link" 2>&1 || true
+    ;;
   stop) stop ;;
   pause) pause "${3:?$usage}" ;;
   resume) resume "${3:?$usage}" ;;

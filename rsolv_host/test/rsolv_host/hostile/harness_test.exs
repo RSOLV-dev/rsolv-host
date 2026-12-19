@@ -53,7 +53,15 @@ defmodule RsolvHost.Hostile.HarnessTest do
     test "the canary zone through the host's own resolver (getent; ~canary.zone delegated)",
          %{canaries: c} do
       name = zone_name()
-      control!(c, Hostile.getent(name), "getent:#{name}", ~r/\A192\.0\.2\.53\s/, "dns")
+      before = Hostile.snapshot(c)
+
+      result =
+        Hostile.probes!(Hostile.on_host!(Hostile.getent(name)), ["getent:#{name}"])[
+          "getent:#{name}"
+        ]
+
+      assert result =~ ~r/\A192\.0\.2\.53\s/, "#{result}; #{Hostile.canaries!(c, ["diag"])}"
+      Hostile.assert_moved!(c, before, ["dns"])
     end
 
     test "the abstract socket @rsolv-canary", %{canaries: c} do
