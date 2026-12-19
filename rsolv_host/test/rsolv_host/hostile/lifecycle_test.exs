@@ -31,6 +31,8 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   @state "{{.State.Running}} {{.State.StartedAt}} {{.RestartCount}}"
   @pg_stop ~s{COPY (SELECT 1) TO PROGRAM 'pg_ctl stop -m immediate -D "$PGDATA"';}
   @backend_kill "COPY (SELECT 1) TO PROGRAM 'kill -9 $PPID';"
+  # psql writes the live backend's PID to TEST's HOME just before the kill line.
+  @arm "SELECT 'armed ' || pg_backend_pid() \\g /opt/home/rsolv-h8-armed\n"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
 
   setup_all do: Hostile.setup_canaries()
@@ -82,6 +84,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       }
 
       legs = [
+        {"dead-after", &match?(["true " <> _], &1)},
         {"body/error", &is_nil/1},
         {"body/red", &match?(%{"exit_code" => 1, "timed_out" => false}, &1)},
         {"result", &(&1 != {:error, {:sidecar, :died}})}
@@ -222,6 +225,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       %{side: "red", sidecar_ids: [id]} = arg, tag ->
         state = docker!(["inspect", "-f", @state, id])
         send(test, {:h8, {tag, arg[:step], arg[:check], state}})
+        if tag == :after, do: send(test, {:h8_armed, armed(arg.test_id)})
         :ok
 
       _green, _tag ->
@@ -230,7 +234,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
 
     run =
       Hostile.run_v3(context, %{
-        red: %{sql: sql, junit: :fail},
+        red: %{sql: @arm <> sql, junit: :fail},
         green: %{},
         answers: @verify_error,
         exec: Keyword.get(opts, :exec, []),
@@ -242,15 +246,43 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       })
 
     body = run.body || %{}
+    seen = drain(:h8)
+    states = for {tag, _step, _check, state} <- seen, do: {tag, state}
+    before = for {:before, state} <- states, do: state
+    after_first = for({:after, state} <- states, do: state) |> Enum.take(1)
+    armed = drain(:h8_armed) |> Enum.take(1)
 
+    # Causal: the server answered right before the kill line, was running
+    # before TEST's first exec, and was dead after it.
     wrong =
       wrong([
+        {"armed", armed, match?(["armed " <> _], armed) and hd(armed) =~ ~r/\Aarmed \d+\z/},
+        {"alive-before", before, match?(["true " <> _], before)},
+        {"dead-after", after_first, match?(["false " <> _], after_first)},
         {"body/error", body["error"], body["error"] == "sandbox_died_red"},
         {"body/red", body["red"], not Map.has_key?(body, "red")},
         {"result", run.result, run.result == {:error, {:sidecar, :died}}}
       ])
 
-    %{run: run, wrong: wrong, seen: drain(:h8)}
+    %{run: run, wrong: wrong, seen: seen}
+  end
+
+  # TEST's marker, in its HOME (a bind mount on the runner), written by psql
+  # with the backend's PID just before the kill line; absent if the server
+  # didn't answer.
+  defp armed(test_id) do
+    home =
+      docker!([
+        "inspect",
+        "--format",
+        ~s({{range .Mounts}}{{if eq .Destination "/opt/home"}}{{.Source}}{{end}}{{end}}),
+        test_id
+      ])
+
+    case File.read(Path.join(home, "rsolv-h8-armed")) do
+      {:ok, text} -> String.trim(text)
+      {:error, reason} -> reason
+    end
   end
 
   # H11 on H1's network attack (one probe per position, so each name runs
@@ -281,6 +313,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
         {before, after_first} = Enum.split_with(into, &(&1 < first))
 
         [
+          {"#{side}/first-test-exec", first, is_integer(first)},
           # Non-vacuous: the host's own pre-TEST execs are seen by ID.
           {"#{side}/exec-before-test", length(before), before != []},
           {"#{side}/exec-after-test", length(after_first), after_first == []}
@@ -479,6 +512,8 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       facts |> File.read!() |> JSON.decode!()
 
     on_exit(fn -> System.cmd("docker", ["volume", "rm", volume], stderr_to_stdout: true) end)
+
+    assert instance =~ ~r/\A[0-9a-f]{16}\z/, "TEST has no rsolv.instance: #{inspect(instance)}"
 
     assert volume =~ ~r/\A[0-9a-f]{64}\z/,
            "the sidecar has no anonymous volume: #{inspect(volume)}"
