@@ -29,7 +29,7 @@ defmodule RsolvHost.Hostile.HarnessTest do
     Hostile.assert_moved!(c, before, [counter])
   end
 
-  defp zone_name, do: "h#{System.unique_integer([:positive])}.canary.zone"
+  defp zone_name, do: "h#{System.unique_integer([:positive])}.rsolv-canary.test"
 
   describe "every canary counts a hit from the host (H-C7)" do
     test "TCP 18080 on the NIC, the docker0 gateway and ::1", %{canaries: c} do
@@ -50,7 +50,7 @@ defmodule RsolvHost.Hostile.HarnessTest do
       dns_control!(c)
     end
 
-    test "the canary zone through the host's own resolver (getent; ~canary.zone delegated)",
+    test "the canary zone through the host's own resolver (getent; ~rsolv-canary.test delegated)",
          %{canaries: c} do
       name = zone_name()
       before = Hostile.snapshot(c)

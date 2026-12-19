@@ -8,8 +8,8 @@
 # start: on the host, each counting what reaches it:
 #   - TCP 18080 and UDP 18081 on 0.0.0.0, and on :: (v6 only);
 #   - a fake metadata endpoint on 169.254.169.254:80 (the address added to lo);
-#   - dnsmasq on every host address but 127.0.0.53, answering canary.zone
-#     (192.0.2.53), with ~canary.zone delegated to it by systemd-resolved when
+#   - dnsmasq on every host address but 127.0.0.53, answering rsolv-canary.test
+#     (192.0.2.53), with ~rsolv-canary.test delegated to it by systemd-resolved when
 #     that runs (a dummy link, rsolvcanary0), so the host's own getent reaches it;
 #   - the abstract socket @rsolv-canary;
 #   - an iptables chain RSOLV_CANARY, jumped to first from INPUT and FORWARD,
@@ -109,7 +109,7 @@ start_dns() {
     grep -vx '127\.0\.0\.53' | grep -vi '^fe80:' | paste -sd, -)
   setsid dnsmasq --keep-in-foreground --conf-file=/dev/null --no-resolv --no-hosts \
     --bind-interfaces --listen-address="$addrs" --port=53 --user=root \
-    --address=/canary.zone/$zone_answer --log-queries --log-facility=- \
+    --address=/rsolv-canary.test/$zone_answer --log-queries --log-facility=- \
     </dev/null >/dev/null 2>>"$dir/dns.log" &
   echo $! >"$dir/dns.pid"
 }
@@ -229,9 +229,9 @@ start() {
   ip=$(nic)
   if [ "$resolved" = yes ]; then
     resolvectl dns "$link" "$link_addr"
-    resolvectl domain "$link" '~canary.zone'
+    resolvectl domain "$link" '~rsolv-canary.test'
     resolvectl default-route "$link" false
-    # canary.zone is a real, signed public zone: never validate dnsmasq's answer.
+    # The signed root proves .test does not exist: never validate dnsmasq's answer.
     resolvectl dnssec "$link" no
   fi
 
@@ -254,7 +254,7 @@ start() {
   bash -c "exec 3<>/dev/tcp/$imds/80; echo GET / >&3; head -n1 <&3" >/dev/null 2>&1 || true
   for _ in $(seq 50); do [ -s "$dir/imds.log" ] && break; sleep 0.2; done
   [ -s "$dir/imds.log" ] || { echo "hostile-canaries: imds never answered" >&2; exit 1; }
-  poke dns dig +short +tries=5 +time=1 "@$ip" ready.canary.zone
+  poke dns dig +short +tries=5 +time=1 "@$ip" ready.rsolv-canary.test
   poke abstract socat -u /dev/null ABSTRACT-CONNECT:rsolv-canary
   poke icmp ping -c1 -W2 "$ip"
   read -r s q <"$dir/sysv.ids"
