@@ -396,8 +396,10 @@ defmodule RsolvHost.Sidecar do
   Docker sets OOMKilled from an event, so it can land after the exec returns
   (T18); the kernel counts the kill before the child is reaped. TEST can't
   forge the count: the file is the host's, outside TEST's mount and cgroup
-  namespaces, and only the kernel writes or resets it. A cgroup path without
-  TEST's ID (PID 1 gone, its PID reused) is refused.
+  namespaces, and only the kernel writes or resets it. The cgroup path must be
+  exactly TEST's, as the systemd (`/system.slice/docker-<id>.scope`) or
+  cgroupfs (`/docker/<id>`) driver names it; any other (PID 1 gone and its PID
+  reused, or a nested or look-alike cgroup) is refused.
   """
   @spec after_exec(%{
           required(:exec) => module(),
@@ -419,7 +421,7 @@ defmodule RsolvHost.Sidecar do
     with {:ok, [pid]} when pid > 0 <- state(exec, test, "{{.State.Pid}}", [:count]),
          {:ok, "0::" <> cgroup} <- read.("/proc/#{pid}/cgroup"),
          {:ok, path} <- line(cgroup),
-         true <- String.contains?(path, test),
+         true <- path in ["/system.slice/docker-#{test}.scope", "/docker/#{test}"],
          {:ok, events} <- read.(Path.join(["/sys/fs/cgroup", path, "memory.events"])),
          [[kills]] <- Regex.scan(~r/^oom_kill (\d{1,20})$/m, events, capture: :all_but_first) do
       if String.to_integer(kills) == 0, do: :ok, else: {:died, {:test, :oom_killed}}

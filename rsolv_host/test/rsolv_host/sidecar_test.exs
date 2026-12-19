@@ -753,15 +753,32 @@ defmodule RsolvHost.SidecarTest do
       assert backstop(read({:ok, limited})) == :ok
     end
 
-    test "a PID now in another container's cgroup (reused) is {:sandbox, :inspect}, never :ok" do
-      other = "/system.slice/docker-#{String.duplicate("ab", 32)}.scope"
-
-      read = fn
-        "/proc/4101/cgroup" -> {:ok, "0::#{other}\n"}
-        "/sys/fs/cgroup" <> ^other <> "/memory.events" -> {:ok, @events}
+    # A cgroup answering `events`, whatever its path, so only the path check refuses it.
+    defp at(path, events \\ @events) do
+      fn
+        "/proc/4101/cgroup" -> {:ok, "0::#{path}\n"}
+        "/sys/fs/cgroup" <> ^path <> "/memory.events" -> {:ok, events}
       end
+    end
 
-      assert backstop(read) == {:error, {:sandbox, :inspect}}
+    test "TEST's cgroupfs-driver path (/docker/<id>) is read like systemd's" do
+      oom = "oom 1\noom_kill 1\n"
+      assert backstop(at("/docker/#{@tid}", oom)) == {:died, {:test, :oom_killed}}
+    end
+
+    for {name, path} <- [
+          {"another container's cgroup (a reused PID)",
+           "/system.slice/docker-#{String.duplicate("ab", 32)}.scope"},
+          {"a cgroup nested under TEST's", "/system.slice/docker-#{@tid}.scope/escape"},
+          {"a nested cgroupfs path", "/docker/#{@tid}/escape"},
+          {"a path holding TEST's ID as a substring", "/system.slice/x-#{@tid}-y.scope"},
+          {"TEST's scope under another parent", "/user.slice/system.slice/docker-#{@tid}.scope"},
+          {"TEST's ID with a suffix", "/docker/#{@tid}0"},
+          {"TEST's ID alone", "/#{@tid}"}
+        ] do
+      @path path
+      test "#{name} is {:sandbox, :inspect}, never :ok",
+        do: assert(backstop(at(@path)) == {:error, {:sandbox, :inspect}})
     end
 
     for {name, cgroup, events, pid} <- [
