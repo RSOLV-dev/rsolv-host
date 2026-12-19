@@ -20,11 +20,8 @@ arch=$(uname -m)
 mkdir -p "$dir"
 dir=$(realpath "$dir")
 
-# fetch <url> <sha256> <file>: downloads, then fails unless the file matches.
-fetch() {
-  curl -fsSLo "$3" "$1"
-  echo "$2  $3" | sha256sum -c -
-}
+# shellcheck source=SCRIPTDIR/fetch.sh
+source "$here/fetch.sh"
 
 tarball="$erts/linux_$arch.tar.gz"
 want=$(jq -er --arg t "linux_$arch" '.targets[$t].sha256' "$here/../erts.lock")
