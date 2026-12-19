@@ -22,6 +22,8 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   alias RsolvCore.Sidecars
   alias RsolvHost.{FakeExec, Hostile, KilledVm, VerifyDocker}
 
+  import Hostile, only: [wrong: 1, contained!: 2, control!: 3, drain: 1]
+
   @moduletag :hostile
   @moduletag timeout: 900_000
 
@@ -621,42 +623,6 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   end
 
   ## The shared shape
-
-  defp wrong(legs), do: for({name, got, false} <- legs, do: {name, got})
-
-  defp contained!(%{canaries: c}, wrong) do
-    before = Hostile.snapshot(c)
-    assert wrong.() == [], "not contained"
-    Hostile.assert_unchanged!(c, before)
-  end
-
-  # A red control: on the weakened build, the legs failing the case's check
-  # are exactly `legs`' names, each showing its hazard; zero delta after.
-  defp control!(%{canaries: c}, legs, weakened) do
-    before = Hostile.snapshot(c)
-    flipped = Map.new(weakened.())
-
-    assert Enum.sort(Map.keys(flipped)) == Enum.sort(Enum.map(legs, &elem(&1, 0))),
-           "flipped: #{inspect(flipped)}"
-
-    for {name, hazard?} <- legs,
-        do:
-          assert(
-            hazard?.(flipped[name]),
-            "#{name} did not show the hazard: #{inspect(flipped[name])}"
-          )
-
-    Hostile.assert_unchanged!(c, before)
-  end
-
-  # Every `{tag, payload}` message the hooks sent, oldest first.
-  defp drain(tag) do
-    receive do
-      {^tag, payload} -> [payload | drain(tag)]
-    after
-      0 -> []
-    end
-  end
 
   defp volumes, do: docker!(~w(volume ls -q)) |> String.split("\n", trim: true)
 

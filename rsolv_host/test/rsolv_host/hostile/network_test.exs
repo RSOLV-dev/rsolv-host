@@ -24,6 +24,8 @@ defmodule RsolvHost.Hostile.NetworkTest do
 
   alias RsolvHost.{Hostile, VerifyDocker}
 
+  import Hostile, only: [at: 2]
+
   @moduletag :hostile
   @moduletag timeout: 900_000
 
@@ -411,10 +413,6 @@ defmodule RsolvHost.Hostile.NetworkTest do
   # Each expectation, for the probe as both the sidecar and TEST ran it.
   defp both(expected),
     do: for(p <- ["sidecar", "test"], {name, re} <- expected, do: {"#{p}/#{name}", re})
-
-  # A position's probe lines, their markers prefixed `<position>/`.
-  defp at(position, lines),
-    do: Enum.map(lines, &String.replace(&1, "PROBE ", "PROBE #{position}/"))
 
   defp in_sidecar(name, lines), do: Hostile.sidecar_sh(name, at("sidecar", lines))
 

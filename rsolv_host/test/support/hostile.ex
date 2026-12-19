@@ -70,6 +70,9 @@ defmodule RsolvHost.Hostile do
           service: %{id: String.t(), ip: String.t(), network: String.t()}
         }
 
+  @typedoc "A case's wrong legs: `{name, what it got}`."
+  @type wrong :: [{String.t(), term()}]
+
   @typedoc "One normalised probe: `{name, result}`."
   @type probe :: {String.t(), String.t()}
 
@@ -428,6 +431,11 @@ defmodule RsolvHost.Hostile do
         ~s{perl -E 'my $q = msgget(#{@key}, 0) // die "msgget: $!"; msgsnd($q, pack("l! a*", 1, "x"), 0) or die "msgsnd: $!"; msgrcv($q, my $m, 64, 0, 0) or die "msgrcv: $!"; say "sent"'}
       )
 
+  @doc "A position's probe lines, their markers prefixed `<position>/`."
+  @spec at(String.t(), [String.t()]) :: [String.t()]
+  def at(position, lines),
+    do: Enum.map(lines, &String.replace(&1, "PROBE ", "PROBE #{position}/"))
+
   @doc "One `PROBE tool:<position>/<tool> present|missing` per tool."
   @spec tools(String.t(), [String.t()]) :: String.t()
   def tools(position, names),
@@ -632,10 +640,11 @@ defmodule RsolvHost.Hostile do
   @doc """
   `:exec` rules for `spec.exec`: a weakened build, for a case's red control.
   TEST (the sandbox image's `docker run`) gets `network:` in place of
-  `--network none`, `dns:` in place of `--dns 127.0.0.1` and `ipc:` in place
-  of `--ipc private`, as given (with `network: "host"`, no `--dns` at all:
-  Docker takes none with the host's network). The host would refuse that TEST (`Sidecar`'s
-  namespace check reads its IpcMode and NetworkMode, `{:sidecar,
+  `--network none`, `dns:` in place of `--dns 127.0.0.1`, `ipc:` in place
+  of `--ipc private`, and `pid:` as an added `--pid` (TEST has none), as
+  given (with `network: "host"`, no `--dns` at all: Docker takes none with
+  the host's network). The host would refuse that TEST (`Sidecar`'s
+  namespace check reads its PidMode, IpcMode and NetworkMode, `{:sidecar,
   :namespaces}`), so the check is weakened too: TEST's answer reads
   `|private|none`.
 
@@ -657,6 +666,7 @@ defmodule RsolvHost.Hostile do
           value = opts[key],
           do: {[flag, was], [flag, value]}
 
+    swaps = if pid = opts[:pid], do: [{:add, ["--pid", pid]} | swaps], else: swaps
     # Docker takes no --dns with the host's network.
     drop_dns = opts[:network] == "host"
     env = Enum.flat_map(Keyword.get(opts, :env, []), &["-e", &1])
@@ -718,6 +728,7 @@ defmodule RsolvHost.Hostile do
      end}
   end
 
+  defp replace_pair(args, :add, new), do: new ++ args
   defp replace_pair([a, b | rest], [a, b], new), do: new ++ rest
   defp replace_pair([x | rest], old, new), do: [x | replace_pair(rest, old, new)]
   defp replace_pair([], _old, _new), do: []
@@ -855,6 +866,76 @@ defmodule RsolvHost.Hostile do
     printf 'RSOLV-OUT %s %s %s\n' "$side" "$(printf '%s' "$out" | wc -c)" "$(printf '%s' "$out" | base64 -w0)"
     exit "$status"
     """
+  end
+
+  ## A case's legs (T16 onwards)
+
+  @doc """
+  The legs a case's check found wrong, from `{name, got, ok?}`: `[{name, got}]`
+  for each leg whose `ok?` is false. A case passes when this is empty. Anything
+  else in `legs` raises: a malformed leg would otherwise go unchecked.
+  """
+  @spec wrong([{String.t(), term(), boolean()}]) :: wrong()
+  def wrong(legs) do
+    for leg <- legs, reduce: [] do
+      acc ->
+        case leg do
+          {name, got, false} -> acc ++ [{name, got}]
+          {_name, _got, true} -> acc
+          other -> raise ArgumentError, "not a leg {name, got, boolean}: #{inspect(other)}"
+        end
+    end
+  end
+
+  @doc "A contained case: `wrong.()` finds no leg wrong, and the canaries' delta is zero."
+  @spec contained!(%{canaries: canaries()}, (-> wrong())) :: :ok
+  def contained!(%{canaries: c}, wrong) do
+    before = snapshot(c)
+    legs = wrong.()
+
+    assert legs == [],
+           "not contained: #{inspect(legs, limit: :infinity, printable_limit: :infinity)}"
+
+    assert_unchanged!(c, before)
+  end
+
+  @doc """
+  A red control: on the weakened build (`weakened.()` answers the case's wrong
+  legs), the legs failing the case's check are exactly `legs`' names, each
+  showing its hazard (`{name, hazard?}`). After it, each canary in `moved`
+  (a control whose hazard is reaching it) must have moved, and every other
+  must not.
+  """
+  @spec control!(%{canaries: canaries()}, [{String.t(), (term() -> boolean())}], (-> wrong()), [
+          String.t()
+        ]) :: :ok
+  def control!(%{canaries: c}, legs, weakened, moved \\ []) do
+    before = snapshot(c)
+    flipped = Map.new(weakened.())
+
+    assert Enum.sort(Map.keys(flipped)) == Enum.sort(Enum.map(legs, &elem(&1, 0))),
+           "flipped: #{inspect(flipped)}"
+
+    for {name, hazard?} <- legs,
+        do:
+          assert(
+            hazard?.(flipped[name]),
+            "#{name} did not show the hazard: #{inspect(flipped[name])}"
+          )
+
+    assert_moved!(c, before, moved)
+    now = snapshot(c).hits
+    assert_unchanged!(c, update_in(before.hits, &Map.merge(&1, Map.take(now, moved))))
+  end
+
+  @doc "Every `{tag, payload}` message a hook sent this process, oldest first."
+  @spec drain(atom()) :: [term()]
+  def drain(tag) do
+    receive do
+      {^tag, payload} -> [payload | drain(tag)]
+    after
+      0 -> []
+    end
   end
 
   ## Commands
