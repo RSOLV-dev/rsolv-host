@@ -185,7 +185,7 @@ defmodule RsolvHost.VerifyDocker do
   # Whatever a test's role run left: its containers, then its networks.
   defp remove_run(run) do
     for {list, rm} <- [
-          {["ps", "-aq"], ["rm", "-f"]},
+          {["ps", "-aq"], ["rm", "-f", "-v"]},
           {["network", "ls", "-q"], ["network", "rm"]}
         ] do
       {ids, _status} = System.cmd("docker", list ++ ["--filter", "label=rsolv.run=#{run}"])

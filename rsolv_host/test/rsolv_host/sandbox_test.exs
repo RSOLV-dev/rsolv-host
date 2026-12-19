@@ -321,7 +321,7 @@ defmodule RsolvHost.SandboxTest do
       assert Sandbox.start(start_opts(dir)) == {:error, {:sandbox_setup, :proxy_connect}}
 
       assert Enum.take(docker_args(), -2) == [
-               ["rm", "-f", FakeExec.docker_id("rsolv-41-7-work-proxy")],
+               ["rm", "-f", "-v", FakeExec.docker_id("rsolv-41-7-work-proxy")],
                ["network", "rm", FakeExec.docker_id("rsolv-41-7-net")]
              ]
     end
@@ -699,6 +699,7 @@ defmodule RsolvHost.SandboxTest do
                [
                  "rm",
                  "-f",
+                 "-v",
                  FakeExec.docker_id("rsolv-41-7-work"),
                  FakeExec.docker_id("rsolv-41-7-work-proxy")
                ],
@@ -768,7 +769,7 @@ defmodule RsolvHost.SandboxTest do
       proxy = FakeExec.docker_id("rsolv-41-7-work-proxy")
 
       assert Enum.take(docker_args(), -4) == [
-               ["rm", "-f", sandbox, proxy],
+               ["rm", "-f", "-v", sandbox, proxy],
                ["inspect", "--type", "container", "--format", "{{.Id}}", sandbox],
                ["inspect", "--type", "container", "--format", "{{.Id}}", proxy],
                ["network", "rm", FakeExec.docker_id("rsolv-41-7-net")]
@@ -1335,7 +1336,7 @@ defmodule RsolvHost.SandboxTest do
               do: target
 
         assert rms == [
-                 ["rm", "-f" | if(kinds == [], do: [], else: ["-v"])] ++ in_order ++ [test_id()]
+                 ["rm", "-f", "-v"] ++ in_order ++ [test_id()]
                ]
       end
     end
@@ -1367,11 +1368,12 @@ defmodule RsolvHost.SandboxTest do
       assert rms() == [["rm", "-f", "-v", sidecar("postgres"), sidecar_id("redis"), test_id()]]
     end
 
-    test "without sidecars, teardown keeps host 0.2.2's rm", %{tmp_dir: dir} do
+    test "without sidecars, teardown still removes anonymous volumes (the proxy image declares two)",
+         %{tmp_dir: dir} do
       FakeExec.script([gone()])
 
       assert Sandbox.stop_confirmed(with_services(dir, []), :stdio, nil) == :ok
-      assert rms() == [["rm", "-f", test_id()]]
+      assert rms() == [["rm", "-f", "-v", test_id()]]
     end
   end
 
