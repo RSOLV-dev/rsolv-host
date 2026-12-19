@@ -754,8 +754,14 @@ defmodule RsolvHost.SidecarTest do
     end
 
     test "a PID now in another container's cgroup (reused) is {:sandbox, :inspect}, never :ok" do
-      other = {:ok, "0::/system.slice/docker-#{String.duplicate("ab", 32)}.scope\n"}
-      assert backstop(read({:ok, @events}, other)) == {:error, {:sandbox, :inspect}}
+      other = "/system.slice/docker-#{String.duplicate("ab", 32)}.scope"
+
+      read = fn
+        "/proc/4101/cgroup" -> {:ok, "0::#{other}\n"}
+        "/sys/fs/cgroup" <> ^other <> "/memory.events" -> {:ok, @events}
+      end
+
+      assert backstop(read) == {:error, {:sandbox, :inspect}}
     end
 
     for {name, cgroup, events, pid} <- [
