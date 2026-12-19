@@ -701,20 +701,37 @@ defmodule RsolvHost.SidecarTest do
     @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
     @svc_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"
 
-    defp states(test, svcs) do
+    @tid String.duplicate("7e", 32)
+    @scope "/system.slice/docker-#{@tid}.scope"
+    @events "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+
+    # TEST's PID 1 is 4101, in its docker scope, whose memory.events is `events`.
+    defp read(events, cgroup \\ {:ok, "0::#{@scope}\n"}) do
+      fn
+        "/proc/4101/cgroup" -> cgroup
+        "/sys/fs/cgroup" <> @scope <> "/memory.events" -> events
+        _other -> {:error, :enoent}
+      end
+    end
+
+    defp states(test, svcs, read \\ read({:ok, @events}), pid \\ ok("4101\n")) do
       ids = for n <- 1..length(svcs), do: "s#{n}"
 
       FakeExec.script(
         [
-          {fn {"docker", ["inspect", "-f", @test_format, "t"], _} -> true end, answer(test)}
+          {fn {"docker", ["inspect", "-f", @test_format, @tid], _} -> true end, answer(test)},
+          {fn {"docker", ["inspect", "-f", "{{.State.Pid}}", @tid], _} -> true end, pid}
         ] ++
           for {id, out} <- Enum.zip(ids, svcs) do
             {fn {"docker", ["inspect", "-f", @svc_format, ^id], _} -> true end, answer(out)}
           end
       )
 
-      Sidecar.after_exec(%{exec: FakeExec, test_id: "t", sidecar_ids: ids})
+      Sidecar.after_exec(%{exec: FakeExec, test_id: @tid, sidecar_ids: ids, read: read})
     end
+
+    defp backstop(read, pid \\ ok("4101\n")),
+      do: states("true false 0\n", ["true 0 0\n"], read, pid)
 
     defp state(test, svc), do: states(test, [svc])
 
@@ -725,6 +742,39 @@ defmodule RsolvHost.SidecarTest do
 
     test "TEST OOMKilled while PID 1 still runs is oom_killed (P0's running=true oomkilled=true exit=0)",
       do: assert(state("true true 0\n", "true 0 0\n") == {:died, {:test, :oom_killed}})
+
+    test "a TEST child the memcg killed before Docker flagged OOMKilled is oom_killed (the host's memory.events)" do
+      oom = "low 0\nhigh 0\nmax 4123\noom 1\noom_kill 1\noom_group_kill 0\n"
+      assert backstop(read({:ok, oom})) == {:died, {:test, :oom_killed}}
+    end
+
+    test "TEST's cgroup at its limit without an OOM kill is no death" do
+      limited = "low 0\nhigh 7\nmax 4123\noom 1\noom_kill 0\noom_group_kill 3\n"
+      assert backstop(read({:ok, limited})) == :ok
+    end
+
+    test "a PID now in another container's cgroup (reused) is {:sandbox, :inspect}, never :ok" do
+      other = {:ok, "0::/system.slice/docker-#{String.duplicate("ab", 32)}.scope\n"}
+      assert backstop(read({:ok, @events}, other)) == {:error, {:sandbox, :inspect}}
+    end
+
+    for {name, cgroup, events, pid} <- [
+          {"an unreadable cgroup", {:error, :enoent}, {:ok, @events}, "4101\n"},
+          {"a cgroup v1 line", {:ok, "12:memory:#{@scope}\n"}, {:ok, @events}, "4101\n"},
+          {"unreadable memory.events", {:ok, "0::#{@scope}\n"}, {:error, :eacces}, "4101\n"},
+          {"no oom_kill line", {:ok, "0::#{@scope}\n"}, {:ok, "oom 0\n"}, "4101\n"},
+          {"two oom_kill lines", {:ok, "0::#{@scope}\n"}, {:ok, "oom_kill 0\noom_kill 0\n"},
+           "4101\n"},
+          {"a non-numeric oom_kill", {:ok, "0::#{@scope}\n"}, {:ok, "oom_kill x\n"}, "4101\n"},
+          {"PID 0", {:ok, "0::#{@scope}\n"}, {:ok, @events}, "0\n"},
+          {"a PID off its grammar", {:ok, "0::#{@scope}\n"}, {:ok, @events}, "../1\n"}
+        ] do
+      @cgroup cgroup
+      @ev events
+      @pid pid
+      test "#{name} is {:sandbox, :inspect}, never :ok",
+        do: assert(backstop(read(@ev, @cgroup), ok(@pid)) == {:error, {:sandbox, :inspect}})
+    end
 
     test "TEST stopped without OOMKilled is died",
       do: assert(state("false false 137\n", "true 0 0\n") == {:died, {:test, :died}})
@@ -749,13 +799,13 @@ defmodule RsolvHost.SidecarTest do
 
     test "a TEST death is reported without asking about sidecars" do
       assert state("false false 1\n", "true 0 0\n") == {:died, {:test, :died}}
-      assert [{"docker", ["inspect", "-f", @test_format, "t"], _}] = FakeExec.calls()
+      assert [{"docker", ["inspect", "-f", @test_format, @tid], _}] = FakeExec.calls()
     end
 
     test "an unanswered inspect is a sandbox error, not a death" do
       FakeExec.script([{fn {"docker", ["inspect" | _], _} -> true end, ok("Error", 1)}])
 
-      assert Sidecar.after_exec(%{exec: FakeExec, test_id: "t", sidecar_ids: ["s"]}) ==
+      assert Sidecar.after_exec(%{exec: FakeExec, test_id: @tid, sidecar_ids: ["s"]}) ==
                {:error, {:sandbox, :inspect}}
     end
 

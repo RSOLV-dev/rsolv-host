@@ -29,6 +29,10 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
   @sidecar_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"
   @path "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   @meminfo "MemTotal:       16000000 kB\n"
+  @events "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
+  @oom_events "low 0\nhigh 0\nmax 4123\noom 1\noom_kill 1\noom_group_kill 0\n"
+  # TEST's PID 1 per side, as `docker inspect -f {{.State.Pid}}` answers it.
+  @test_pids %{"red" => "4101", "green" => "4102"}
 
   defp change_set do
     [
@@ -211,6 +215,7 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
   defp runs?(call, exe), do: match?({_container, _env, [^exe | _]}, exec_call(call))
 
   defp test_id(side), do: FakeExec.docker_id(@side <> side <> "-test")
+  defp side_of(id), do: if(id == test_id("red"), do: "red", else: "green")
   defp sidecar_name(side), do: @side <> side <> "-test-svc-postgres"
   defp sidecar_id(side), do: FakeExec.docker_id(sidecar_name(side))
 
@@ -274,6 +279,8 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
           {fn {"docker", ["inspect", "-f", @test_format, _], _} -> true end,
            ok("true false 0\n")},
           {fn {"docker", ["inspect", "-f", @sidecar_format, _], _} -> true end, ok("true 0 0\n")},
+          {fn {"docker", ["inspect", "-f", "{{.State.Pid}}", _], _} -> true end,
+           fn {_, [_, _, _, id], _} -> ok(@test_pids[side_of(id)] <> "\n") end},
           {fn {"docker", ["exec", _id, "psql" | _], _} -> true end, ok(@evidence_out)},
           {fn {"docker", ["inspect", "-f", t, _], _} -> t =~ "bridge" end, ok("172.17.0.5")},
           {fn {"docker", ["inspect" | _], _} -> true end, ok("172.18.0.2")},
@@ -289,12 +296,32 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
 
   defp deps(context, extra \\ []),
     do:
-      [
-        io: context.io,
-        probe: fn _ip -> :ok end,
-        stat: &File.stat!/1,
-        meminfo: fn -> {:ok, @meminfo} end
-      ] ++ extra
+      Keyword.merge(
+        [
+          io: context.io,
+          probe: fn _ip -> :ok end,
+          stat: &File.stat!/1,
+          meminfo: fn -> {:ok, @meminfo} end,
+          cgroup_read: cgroup_read(fn _side -> @events end)
+        ],
+        extra
+      )
+
+  # The host's cgroup reads: each side's TEST PID in its own docker scope,
+  # whose memory.events is `events.(side)`.
+  defp cgroup_read(events) do
+    files =
+      for {side, pid} <- @test_pids,
+          scope = "/system.slice/docker-#{test_id(side)}.scope",
+          file <- [
+            {"/proc/#{pid}/cgroup", fn -> {:ok, "0::#{scope}\n"} end},
+            {"/sys/fs/cgroup#{scope}/memory.events", fn -> {:ok, events.(side)} end}
+          ],
+          into: %{},
+          do: file
+
+    fn path -> Map.get(files, path, fn -> {:error, :enoent} end).() end
+  end
 
   defp run_verify(context, plan, env \\ %{}) do
     platform(context, plan)
@@ -584,6 +611,41 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
       assert posted_body("verification")["error"] == "sandbox_died_red"
     end
 
+    test "with no report exec, a child OOM kill Docker hasn't flagged yet is still a death, never RED",
+         context do
+      plan = Map.put(plan_v3(), "report", %{"format" => "exunit_trace", "argv" => nil})
+      sandbox(context)
+      platform(context, plan)
+
+      events = fn side ->
+        if side == "red" and after_exec?(:test_exec, "red"), do: @oom_events, else: @events
+      end
+
+      result =
+        Verify.run(%{issue: 7}, context.env, deps(context, cgroup_read: cgroup_read(events)))
+
+      assert posted_body("verification") |> Map.take(["error", "red", "green"]) == %{
+               "error" => "sandbox_died_red"
+             }
+
+      assert result == {:error, {:test, :oom_killed}}
+    end
+
+    test "a cgroup that hit its limit without an OOM kill is no death: RED is posted", context do
+      plan = Map.put(plan_v3(), "report", %{"format" => "exunit_trace", "argv" => nil})
+      sandbox(context)
+      platform(context, plan)
+      limited = "low 0\nhigh 7\nmax 4123\noom 1\noom_kill 0\noom_group_kill 0\n"
+
+      Verify.run(
+        %{issue: 7},
+        context.env,
+        deps(context, cgroup_read: cgroup_read(fn _ -> limited end))
+      )
+
+      assert %{"red" => %{"exit_code" => 1}} = posted_body("verification")
+    end
+
     test "a test_prepare step killed by TEST's OOM is a death, never prepare_failed", context do
       sandbox(context, [
         {&(runs?(&1, "rm") and in_test?(&1, "red")), ok("Killed", 137)},
@@ -753,16 +815,18 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
 
       for {arg, at} <- seen do
         assert arg.test_id == test_id(arg.side) and arg.sidecar_ids == [sidecar_id(arg.side)]
-        # Just before the hook (the disk watchdog's du/df aside): a TEST exec, then its check.
+        # Just before the hook (the disk watchdog's du/df aside): a TEST exec, then its check
+        # (TEST's state, its PID for the cgroup read, the sidecar's state).
         assert [
                  exec,
                  {"docker", ["inspect", "-f", @test_format, _], _},
+                 {"docker", ["inspect", "-f", "{{.State.Pid}}", _], _},
                  {"docker", ["inspect", "-f", @sidecar_format, _], _}
                ] =
                  calls
                  |> Enum.take(at)
                  |> Enum.filter(&match?({"docker", _, _}, &1))
-                 |> Enum.take(-3)
+                 |> Enum.take(-4)
 
         assert in_test?(exec, arg.side)
       end
