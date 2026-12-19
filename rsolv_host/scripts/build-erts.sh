@@ -16,6 +16,12 @@ esac
 [ "$(uname -m)" = "$arch" ] || { echo "build-erts.sh: $arch must be built on $arch (no emulation)" >&2; exit 2; }
 out=$(realpath -m "$out")
 mkdir -p "$out"
+# The image is pinned by digest, so a retried pull gets the same bytes or fails.
+for try in 1 2 3 4 5; do
+  docker pull -q --platform "$platform" "$BUILD_IMAGE" && break
+  [ "$try" -lt 5 ] || exit 1
+  sleep 10
+done
 docker run --rm --network bridge --platform "$platform" \
   -v "$here:/scripts:ro" -v "$out:/out" \
   -v /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro \

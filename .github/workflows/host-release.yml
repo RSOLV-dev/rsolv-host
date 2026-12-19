@@ -17,6 +17,7 @@ on:
       - rsolv_host/scripts/install-zig.sh
       - rsolv_host/scripts/smoke.sh
       - rsolv_host/scripts/build-erts.sh
+      - rsolv_host/scripts/fetch.sh
       - rsolv_host/scripts/build-erts-inside.sh
       - rsolv_host/scripts/erts-inputs.env
       - rsolv_host/erts.lock

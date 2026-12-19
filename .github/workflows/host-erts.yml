@@ -12,6 +12,7 @@ on:
       - .github/workflows/host-erts.yml
       - rsolv_host/erts.lock
       - rsolv_host/scripts/build-erts.sh
+      - rsolv_host/scripts/fetch.sh
       - rsolv_host/scripts/build-erts-inside.sh
       - rsolv_host/scripts/erts-inputs.env
 permissions: {}
