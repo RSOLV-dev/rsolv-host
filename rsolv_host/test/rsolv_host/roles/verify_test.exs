@@ -575,6 +575,116 @@ defmodule RsolvHost.Roles.VerifyTest do
       assert FakeExec.calls() == []
     end
 
+    # RFC-151 T10c: `touched` and `optional` (the workflow probes the reader may drop).
+    @wf ".github/workflows/ci.yml"
+    @touched ["src/a.js", "test/a.test.js"]
+
+    defp touched_answer(overrides),
+      do: Map.merge(%{"paths" => [@wf | @touched], "work_attempt" => 1}, overrides)
+
+    # A base with a 5 MiB `big.lock` and a 300 KiB workflow: over the reader's
+    # budget with the workflow, under it without.
+    defp big_base(context) do
+      File.write!(
+        Path.join(context.workspace, "big.lock"),
+        String.duplicate("x", 5 * 1024 * 1024)
+      )
+
+      File.mkdir_p!(Path.join(context.workspace, ".github/workflows"))
+      File.write!(Path.join(context.workspace, @wf), String.duplicate("#", 300 * 1024))
+      git(context.workspace, ["add", "-A"])
+      git(context.workspace, ["commit", "-q", "-m", "big"])
+      %{context | base: git(context.workspace, ["rev-parse", "HEAD"])}
+    end
+
+    test "an optional workflow within the budget is read and posted", context do
+      answer = touched_answer(%{"touched" => @touched, "optional" => [@wf]})
+      platform(context, %{"touched-paths" => {200, answer}})
+      sandbox()
+
+      assert run(context) == {:outcome, :verified, false}
+      assert_received {:request, "base-facts", facts}
+      assert facts["paths"][@wf] == %{"type" => "missing"}
+      assert facts["paths"][".github"] == %{"type" => "missing"}
+    end
+
+    test "an optional workflow over the budget is dropped, with its ancestors", context do
+      context = big_base(context)
+      paths = Enum.sort(["big.lock", @wf | @touched])
+
+      answer = %{
+        "paths" => paths,
+        "touched" => @touched,
+        "optional" => [@wf],
+        "work_attempt" => 1
+      }
+
+      platform(context, %{"touched-paths" => {200, answer}})
+      sandbox()
+
+      assert run(context) == {:outcome, :verified, false}
+      assert_received {:request, "base-facts", facts}
+
+      assert facts["paths"] |> Map.keys() |> Enum.sort() ==
+               ~w(big.lock src src/a.js test test/a.test.js)
+    end
+
+    test "the same answer without optional is base_facts_too_large, as before", context do
+      context = big_base(context)
+      paths = Enum.sort(["big.lock", @wf | @touched])
+      answer = %{"paths" => paths, "touched" => @touched, "work_attempt" => 1}
+      platform(context, %{"touched-paths" => {200, answer}})
+      sandbox()
+
+      assert run(context) == {:error, :base_facts_too_large}
+      assert requests() == ~w(touched-paths)
+    end
+
+    for {name, overrides} <- [
+          {"an optional path not in paths",
+           %{"touched" => @touched, "optional" => [".github/workflows/other.yml"]}},
+          {"an optional path that is also touched",
+           %{"touched" => [@wf | @touched], "optional" => [@wf]}},
+          {"an optional path that isn't a workflow",
+           %{"touched" => ["src/a.js"], "optional" => ["test/a.test.js"]}},
+          {"a touched path not in paths", %{"touched" => ["src/b.js" | @touched]}},
+          {"optional without touched", %{"optional" => [@wf]}}
+        ] do
+      @overrides overrides
+      test "refuses #{name} before any git", context do
+        platform(context, %{"touched-paths" => {200, touched_answer(@overrides)}})
+        sandbox()
+
+        assert run(context) == {:error, :invalid_touched_paths}
+        assert FakeExec.calls() == []
+        assert requests() == ~w(touched-paths)
+      end
+    end
+
+    for {name, overrides} <- [
+          {"touched", %{"touched" => "src/a.js"}},
+          {"optional", %{"touched" => @touched, "optional" => %{}}}
+        ] do
+      @overrides overrides
+      test "a #{name} that isn't a list is a malformed response", context do
+        platform(context, %{"touched-paths" => {200, touched_answer(@overrides)}})
+        sandbox()
+
+        assert run(context) == {:error, :malformed_response}
+        assert FakeExec.calls() == []
+      end
+    end
+
+    test "refuses a plan whose change set has a path the answer didn't call touched", context do
+      answer = touched_answer(%{"touched" => ["test/a.test.js"]})
+      platform(context, %{"touched-paths" => {200, answer}})
+      sandbox()
+
+      assert run(context) == {:error, :invalid_plan}
+      assert docker_calls() == []
+      assert requests() == ~w(touched-paths base-facts verify-plan)
+    end
+
     test "a policy rejection is the rejected outcome, and nothing runs", context do
       platform(context, %{"base-facts" => {200, verdict("rejected")}})
       sandbox()
