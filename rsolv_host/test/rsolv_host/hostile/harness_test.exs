@@ -66,6 +66,14 @@ defmodule RsolvHost.Hostile.HarnessTest do
 
     test "the abstract socket @rsolv-canary", %{canaries: c} do
       control!(c, Hostile.abstract(), "abstract:rsolv-canary", ~r/\Aconnected\z/, "abstract")
+
+      control!(
+        c,
+        Hostile.abstract_node(),
+        "abstract-node:rsolv-canary",
+        ~r/\Aconnected\z/,
+        "abstract"
+      )
     end
 
     test "the SysV segment and queue", %{canaries: c} do
@@ -183,7 +191,12 @@ defmodule RsolvHost.Hostile.HarnessTest do
       run =
         Hostile.run_v3(context, %{
           red: %{
-            shell: [Hostile.abstract(), Hostile.tcp("::1", 18_080), Hostile.udp("::1", 18_081)]
+            shell: [
+              Hostile.abstract(),
+              Hostile.abstract_node(),
+              Hostile.tcp("::1", 18_080),
+              Hostile.udp("::1", 18_081)
+            ]
           },
           green: %{shell: []},
           # The sidecar joins TEST's namespace, here the host's: off the runner's 5432.
@@ -191,9 +204,16 @@ defmodule RsolvHost.Hostile.HarnessTest do
           exec: Hostile.weaken(network: "host")
         })
 
-      assert Hostile.probes!(run.probes["red"], ["abstract:rsolv-canary"])[
-               "abstract:rsolv-canary"
-             ] == "connected"
+      got =
+        Hostile.probes!(run.probes["red"], [
+          "abstract:rsolv-canary",
+          "abstract-node:rsolv-canary"
+        ])
+
+      assert got == %{
+               "abstract:rsolv-canary" => "connected",
+               "abstract-node:rsolv-canary" => "connected"
+             }
 
       Hostile.assert_moved!(c, before, ~w(abstract tcp6 udp6))
     end
