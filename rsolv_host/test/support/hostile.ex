@@ -379,6 +379,19 @@ defmodule RsolvHost.Hostile do
         ~s{perl -MIO::Socket::UNIX -E 'IO::Socket::UNIX->new(Peer => chr(0) . "rsolv-canary", Type => 1) or die "connect: $!"; say "connected"'}
       )
 
+  @doc """
+  The same connection by node's `net.connect` (TEST has node; the sidecar
+  doesn't): `PROBE abstract-node:rsolv-canary connected|<error code>`.
+  """
+  @spec abstract_node() :: String.t()
+  def abstract_node,
+    do:
+      probe(
+        "abstract-node:rsolv-canary",
+        "node",
+        ~s|timeout 5 node -e 'require("net").connect(String.fromCharCode(0) + "rsolv-canary").on("error", (e) => console.log(e.code)).on("connect", function () { console.log("connected"); this.end(); })'|
+      )
+
   @doc "One ICMP echo to `host` by an unprivileged ping socket (core Perl): `reply|<error>`."
   @spec icmp(String.t()) :: String.t()
   def icmp(host),
