@@ -1,0 +1,54 @@
+{
+  "build_evidence": {
+    "green": {
+      "install": [
+        ""
+      ],
+      "prepare": []
+    },
+    "red": {
+      "install": [
+        ""
+      ],
+      "prepare": []
+    }
+  },
+  "change_set_digest": "sha256:d4e0685894d144348adf0a5d8acc6015d760e2ee18f678250df9bec0a9adcfa6",
+  "green": {
+    "exit_code": 0,
+    "report": "eyJ0ZXN0UmVzdWx0cyI6W3siYXNzZXJ0aW9uUmVzdWx0cyI6W3siZnVsbE5hbWUiOiJ4Iiwic3RhdHVzIjoicGFzc2VkIn1dLCJuYW1lIjoiL3dvcmsvdGVzdC9hLnRlc3QuanMiLCJzdGF0dXMiOiJwYXNzZWQifV19",
+    "timed_out": false
+  },
+  "policy_version": "2026-11-v1",
+  "red": {
+    "exit_code": 1,
+    "report": "eyJ0ZXN0UmVzdWx0cyI6W3siYXNzZXJ0aW9uUmVzdWx0cyI6W3siZnVsbE5hbWUiOiJ4Iiwic3RhdHVzIjoiZmFpbGVkIn1dLCJuYW1lIjoiL3dvcmsvdGVzdC9hLnRlc3QuanMiLCJzdGF0dXMiOiJmYWlsZWQifV19",
+    "timed_out": false
+  },
+  "red_digest": "sha256:69277f44546dee3c9c684512859d98c6d89cc61494566ca4d311e2527233e08b",
+  "sidecar_evidence": {
+    "green": [
+      {
+        "digest": "sha256:e711be2c7ff64c9eb8883fc87571621be6caa2f943d825a49e5d20ac5b0221d7",
+        "extensions_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "image_id": "sha256:abababababababababababababababababababababababababababababababab",
+        "kind": "postgres",
+        "major": 17,
+        "server_version_num": "170012",
+        "settings_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    ],
+    "red": [
+      {
+        "digest": "sha256:e711be2c7ff64c9eb8883fc87571621be6caa2f943d825a49e5d20ac5b0221d7",
+        "extensions_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "image_id": "sha256:abababababababababababababababababababababababababababababababab",
+        "kind": "postgres",
+        "major": 17,
+        "server_version_num": "170012",
+        "settings_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    ]
+  }
+}
+
