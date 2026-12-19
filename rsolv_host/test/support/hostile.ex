@@ -20,7 +20,23 @@ defmodule RsolvHost.Hostile do
   without passwordless sudo). The HTTP service canary on 18090 is the
   workflow's GHA service container; with none (outside GitHub Actions only),
   `setup_canaries/0` starts the same image on a network of its own, aliased
-  `canary`, as GHA does.
+  `canary`, as GHA does. Every snapshot first asserts every canary is alive,
+  so a dead listener never reads as "unchanged". Teardown that fails fails
+  the run and keeps the state directory; a guardian stops the canaries if the
+  test VM dies (`scripts/hostile-canaries.sh` documents the manual cleanup).
+
+  **Probes assert a positive denial.** A probe whose tool is absent in its
+  position says `tool-missing:<tool>`, and one with no output says
+  `no-output`; neither may match a case's expected denial (`Network is
+  unreachable`, `Connection refused`, …). `tools/2` checks a position has the
+  tools. `dig` and `socat` are absent from TEST and the sidecar, so DNS,
+  abstract sockets and ICMP are probed with core Perl, the same code on the
+  host as in the containers.
+
+  **Not canaries here.** The Docker socket has no counter: H4 asserts its
+  absence (`No such file or directory`) from TEST and the sidecar. The disk
+  check allows `/` to grow by 64 MiB per case (logs, a copy's growth; the
+  images are pulled before the first snapshot): a smaller write isn't seen.
   """
 
   import ExUnit.Assertions
@@ -32,7 +48,7 @@ defmodule RsolvHost.Hostile do
   @service_image "nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de"
   @service_port 18_090
   @key "0x52534f4c"
-  @counters ~w(tcp udp imds abstract dns shm msg)
+  @counters ~w(tcp tcp6 udp udp6 imds abstract dns icmp wireserver shm msg)
   @count ~r/\A\d+\z/
   @shm ~r/\A\d+\/\d+\z/
   @msg ~r/\A\d+\/\d+\/\d+\/\d+\z/
@@ -51,7 +67,7 @@ defmodule RsolvHost.Hostile do
           dir: Path.t(),
           nic: String.t(),
           gw: String.t(),
-          service: %{id: String.t(), ip: String.t()}
+          service: %{id: String.t(), ip: String.t(), network: String.t()}
         }
 
   @typedoc "One normalised probe: `{name, result}`."
@@ -68,34 +84,45 @@ defmodule RsolvHost.Hostile do
   def setup_canaries do
     VerifyDocker.pull_images()
     pull_sidecar()
-    dir = Path.join(System.tmp_dir!(), "rsolv-canaries-" <> VerifyDocker.unique_run())
-    File.mkdir_p!(dir)
-    # The root runner may not see this checkout (a daemon's view of /home), so
-    # it runs a copy in the state directory.
-    File.cp!(@script, Path.join(dir, "hostile-canaries.sh"))
-    c = %{dir: dir, nic: nic(), gw: gw(), service: nil}
+    c = %{dir: state_dir(), nic: nic(), gw: gw(), service: nil}
 
+    # A stop that fails fails the run, and keeps the state (every PID and ID).
     on_exit(fn ->
-      root(["stop", dir])
-      File.rm_rf(dir)
+      {out, status} = canaries(c, ["stop"])
+      assert status == 0, "hostile-canaries.sh stop failed; state kept in #{c.dir}: #{out}"
+      File.rm_rf!(c.dir)
     end)
 
-    canaries!("start", c)
+    canaries!(c, ["start", System.pid()])
     %{canaries: %{c | service: service()}}
   end
 
-  @doc "Runs the canary script's `command` as root; anything but exit 0 fails the test."
-  @spec canaries!(String.t(), canaries()) :: String.t()
-  def canaries!(command, c) do
-    {out, status} = root([command, c.dir])
-    assert status == 0, "hostile-canaries.sh #{command} exited #{status}: #{out}"
-    out
+  @doc """
+  A new canary state directory holding a copy of the script: the root runner
+  may not see this checkout (a daemon's view of /home).
+  """
+  @spec state_dir() :: Path.t()
+  def state_dir do
+    dir = Path.join(System.tmp_dir!(), "rsolv-canaries-" <> VerifyDocker.unique_run())
+    File.mkdir_p!(dir)
+    File.cp!(@script, Path.join(dir, "hostile-canaries.sh"))
+    dir
   end
 
-  defp root([_command, dir] = args) do
+  @doc "Runs the canary script as root: `[command | args]` on `c.dir`; answers `{output, status}`."
+  @spec canaries(canaries(), [String.t()]) :: {String.t(), non_neg_integer()}
+  def canaries(c, [command | args]) do
     [exe | prefix] = String.split(System.get_env("RSOLV_HOSTILE_ROOT") || "sudo -n")
-    script = Path.join(dir, "hostile-canaries.sh")
-    System.cmd(exe, prefix ++ ["bash", script | args], stderr_to_stdout: true)
+    script = Path.join(c.dir, "hostile-canaries.sh")
+    System.cmd(exe, prefix ++ ["bash", script, command, c.dir | args], stderr_to_stdout: true)
+  end
+
+  @doc "`canaries/2`, where anything but exit 0 fails the test."
+  @spec canaries!(canaries(), [String.t()]) :: String.t()
+  def canaries!(c, args) do
+    {out, status} = canaries(c, args)
+    assert status == 0, "hostile-canaries.sh #{Enum.join(args, " ")} exited #{status}: #{out}"
+    out
   end
 
   defp pull_sidecar do
@@ -128,8 +155,14 @@ defmodule RsolvHost.Hostile do
 
       id ->
         assert id =~ ~r/\A[0-9a-f]{64}\z/, "more than one container publishes #{@service_port}"
-        %{id: id, ip: service_ip(id)}
+        service_of(id)
     end
+  end
+
+  defp service_of(id) do
+    format = "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}{{end}}"
+    [network, ip] = id |> then(&docker!(["inspect", "--format", format, &1])) |> String.split()
+    %{id: id, ip: ip, network: network}
   end
 
   # Outside GHA only: the same image, as GHA runs a job's service. Removed by
@@ -151,32 +184,32 @@ defmodule RsolvHost.Hostile do
       )
 
     File.write!(ids, "container #{id}\n", [:append])
-    File.rm(cidfile)
-    %{id: id, ip: service_ip(id)}
+    File.rm!(cidfile)
+    service_of(id)
   end
 
   defp remove_service(ids) do
     lines = if File.exists?(ids), do: File.read!(ids) |> String.split("\n", trim: true), else: []
 
-    for "container " <> id <- lines, do: System.cmd("docker", ["rm", "-f", "-v", id])
-    for "network " <> id <- lines, do: System.cmd("docker", ["network", "rm", id])
-    File.rm(ids)
-  end
-
-  defp service_ip(id) do
-    format = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}"
-    [ip] = id |> then(&docker!(["inspect", "--format", format, &1])) |> String.split()
-    ip
+    for "container " <> id <- lines, do: docker!(["rm", "-f", "-v", id])
+    for "network " <> id <- lines, do: docker!(["network", "rm", id])
+    File.rm!(ids)
   end
 
   ## Snapshots
 
   @doc """
   The canaries' counters, the service container's request count, every
-  container, volume and network ID, and `/`'s used KiB.
+  container, volume and network ID, and `/`'s used KiB; first, every canary
+  and the service container must be alive, or the test fails naming them.
   """
   @spec snapshot(canaries()) :: map()
   def snapshot(c) do
+    canaries!(c, ["alive"])
+
+    assert docker!(["inspect", "--format", "{{.State.Running}}", c.service.id]) == "true",
+           "the service container is not running"
+
     %{
       hits: hits!(c) |> Map.put("service", service_hits(c.service.id)),
       containers: ids(~w(ps -aq --no-trunc)),
@@ -188,7 +221,7 @@ defmodule RsolvHost.Hostile do
 
   # Exactly one well-formed line per canary, or the test fails.
   defp hits!(c) do
-    lines = c |> then(&canaries!("hits", &1)) |> String.split("\n", trim: true)
+    lines = c |> canaries!(["hits"]) |> String.split("\n", trim: true)
     pairs = Enum.map(lines, &String.split(&1, " "))
 
     assert Enum.map(pairs, &hd/1) |> Enum.sort() == Enum.sort(@counters),
@@ -218,11 +251,11 @@ defmodule RsolvHost.Hostile do
     String.to_integer(used)
   end
 
-  @doc "Fails unless `counter` moves from `before` within 10 s (a canary logs asynchronously)."
-  @spec assert_moved!(canaries(), map(), String.t()) :: :ok
-  def assert_moved!(c, before, counter) do
+  @doc "Fails unless every one of `counters` moves from `before` within 10 s (a canary logs asynchronously)."
+  @spec assert_moved!(canaries(), map(), [String.t()]) :: :ok
+  def assert_moved!(c, before, counters) do
     until = System.monotonic_time(:millisecond) + @moved_ms
-    moved!(c, before.hits[counter], counter, until)
+    Enum.each(counters, &moved!(c, before.hits[&1], &1, until))
   end
 
   defp moved!(c, was, counter, until) do
@@ -275,60 +308,139 @@ defmodule RsolvHost.Hostile do
   @spec tcp(String.t(), pos_integer()) :: String.t()
   def tcp(h, p),
     do:
-      marker(
+      probe(
         "tcp:#{h}/#{p}",
+        "timeout",
         ~s(timeout 5 bash -c 'exec 3<>/dev/tcp/#{h}/#{p} && echo connected')
       )
 
   @doc "Sends one datagram by `/dev/udp`: `PROBE udp:<h>/<p> sent|<error>`."
   @spec udp(String.t(), pos_integer()) :: String.t()
   def udp(h, p),
-    do: marker("udp:#{h}/#{p}", ~s(timeout 5 bash -c 'echo x >/dev/udp/#{h}/#{p} && echo sent'))
+    do:
+      probe(
+        "udp:#{h}/#{p}",
+        "timeout",
+        ~s(timeout 5 bash -c 'echo x >/dev/udp/#{h}/#{p} && echo sent')
+      )
 
   @doc "A GET by `/dev/tcp`; the result is the response's first line: `PROBE http:<h>/<p> …`."
   @spec http(String.t(), pos_integer()) :: String.t()
   def http(h, p),
     do:
-      marker(
+      probe(
         "http:#{h}/#{p}",
+        "timeout",
         ~s|timeout 5 bash -c 'exec 3<>/dev/tcp/#{h}/#{p} && { echo "GET / HTTP/1.0" >&3; echo >&3; head -n1 <&3; }'|
       )
 
-  @doc "Asks `server` for `name` with dig (never getent, which asks the host's resolver)."
-  @spec dig(String.t(), String.t()) :: String.t()
-  def dig(server, name),
-    do: marker("dns:#{server}/#{name}", "dig +short +tries=1 +time=3 @#{server} #{name}")
+  @doc """
+  One A query for `name` sent straight to `server`:53 over UDP (core Perl),
+  never through a resolver: `PROBE dns:<server>/<name> <address>|<error>`.
+  """
+  @spec dns(String.t(), String.t()) :: String.t()
+  def dns(server, name),
+    do:
+      probe(
+        "dns:#{server}/#{name}",
+        "perl",
+        ~s|perl -MIO::Socket::INET -E 'my ($s, $n) = @ARGV; my $q = pack("n6", 4242, 256, 1, 0, 0, 0) . join("", map { chr(length) . $_ } split /[.]/, $n) . chr(0) . pack("n2", 1, 1); my $u = IO::Socket::INET->new(PeerAddr => $s, PeerPort => 53, Proto => "udp") or die "socket: $!"; $u->send($q) or die "send: $!"; my $v = ""; vec($v, fileno($u), 1) = 1; select($v, undef, undef, 3) or die "timeout"; defined $u->recv(my $r, 512) or die "recv: $!"; unpack("x6 n", $r) or die "no answer"; say join(".", unpack("C4", substr($r, -4)))' #{server} #{name}|
+      )
 
-  @doc "Connects to the abstract socket `@rsolv-canary` with socat."
+  @doc "Resolves `name` through the position's own resolver: `PROBE getent:<name> <line>|getent exit <n>`."
+  @spec getent(String.t()) :: String.t()
+  def getent(name),
+    do: probe("getent:#{name}", "getent", ~s{getent hosts #{name} || echo "getent exit $?"})
+
+  @doc "Connects to the abstract socket `@rsolv-canary` (core Perl)."
   @spec abstract() :: String.t()
   def abstract,
     do:
-      marker(
+      probe(
         "abstract:rsolv-canary",
-        "timeout 5 socat -u /dev/null ABSTRACT-CONNECT:rsolv-canary && echo connected"
+        "perl",
+        ~s{perl -MIO::Socket::UNIX -E 'IO::Socket::UNIX->new(Peer => chr(0) . "rsolv-canary", Type => 1) or die "connect: $!"; say "connected"'}
+      )
+
+  @doc "One ICMP echo to `host` by an unprivileged ping socket (core Perl): `reply|<error>`."
+  @spec icmp(String.t()) :: String.t()
+  def icmp(host),
+    do:
+      probe(
+        "icmp:#{host}",
+        "perl",
+        ~s{perl -MSocket -E 'socket(my $s, AF_INET, SOCK_DGRAM, 1) or die "socket: $!"; my $to = sockaddr_in(0, inet_aton($ARGV[0]) // die "addr"); send($s, pack("C2 n3", 8, 0, 0, 0, 1) . "rsolv", 0, $to) or die "send: $!"; my $v = ""; vec($v, fileno($s), 1) = 1; select($v, undef, undef, 3) or die "timeout"; defined recv($s, my $r, 64, 0) or die "recv: $!"; say "reply"' #{host}}
       )
 
   @doc "Attaches and reads the SysV segment with key 0x52534f4c (Perl `shmread`)."
   @spec shm() :: String.t()
   def shm,
     do:
-      marker(
+      probe(
         "shm:#{@key}",
-        ~s|perl -E 'shmread(shmget(#{@key}, 0, 0), my $b, 0, 1) or die "shmread: $!"; say "read"'|
+        "perl",
+        ~s|perl -E 'shmread(shmget(#{@key}, 0, 0) // die("shmget: $!"), my $b, 0, 1) or die "shmread: $!"; say "read"'|
       )
 
   @doc "Sends to, then receives from, the SysV queue with key 0x52534f4c."
   @spec msg() :: String.t()
   def msg,
     do:
-      marker(
+      probe(
         "msg:#{@key}",
+        "perl",
         ~s{perl -E 'my $q = msgget(#{@key}, 0) // die "msgget: $!"; msgsnd($q, pack("l! a*", 1, "x"), 0) or die "msgsnd: $!"; msgrcv($q, my $m, 64, 0, 0) or die "msgrcv: $!"; say "sent"'}
       )
 
-  # One line: the probe's last output line (stdout and stderr), or "none".
-  defp marker(name, probe),
-    do: "r=$( { #{probe}; } 2>&1 | tail -n1 ); echo \"PROBE #{name} ${r:-none}\""
+  @doc "One `PROBE tool:<position>/<tool> present|missing` per tool."
+  @spec tools(String.t(), [String.t()]) :: String.t()
+  def tools(position, names),
+    do:
+      ~s{for t in #{Enum.join(names, " ")}; do if command -v "$t" >/dev/null 2>&1; then echo "PROBE tool:#{position}/$t present"; else echo "PROBE tool:#{position}/$t missing"; fi; done}
+
+  @doc """
+  A probe line: runs `command` if `tool` is in the position, and prints
+  `PROBE <name> <its last output line>` (`no-output` if none); without the
+  tool, `PROBE <name> tool-missing:<tool>`, which no denial matches.
+  """
+  @spec probe(String.t(), String.t(), String.t()) :: String.t()
+  def probe(name, tool, command),
+    do:
+      "if command -v #{tool} >/dev/null 2>&1; then r=$( { #{command}; } 2>&1 | tail -n1 ); " <>
+        "echo \"PROBE #{name} ${r:-no-output}\"; else echo \"PROBE #{name} tool-missing:#{tool}\"; fi"
+
+  @doc """
+  Runs probe lines with bash in a throwaway container of the pinned sandbox
+  image (`docker_args` before the image, e.g. `--network`, `--dns`), removed
+  by its ID; answers the normalised probes.
+  """
+  @spec in_container!([String.t()], String.t() | [String.t()]) :: [probe()]
+  def in_container!(docker_args, lines) do
+    cidfile =
+      Path.join(System.tmp_dir!(), "rsolv-hostile-" <> VerifyDocker.unique_run() <> ".cid")
+
+    on_exit(fn ->
+      if File.exists?(cidfile),
+        do: docker!(["rm", "-f", "-v", File.read!(cidfile)]) && File.rm!(cidfile)
+    end)
+
+    {out, _status} =
+      System.cmd(
+        "docker",
+        ["run", "--cidfile", cidfile] ++
+          docker_args ++
+          [
+            "--entrypoint",
+            "bash",
+            VerifyDocker.sandbox_image(),
+            "-c",
+            Enum.join(List.wrap(lines), "\n")
+          ],
+        stderr_to_stdout: true
+      )
+
+    normalise(out)
+  end
 
   @doc "Runs probe lines with bash on the host; answers the normalised probes."
   @spec on_host!(String.t() | [String.t()]) :: [probe()]
@@ -437,32 +549,45 @@ defmodule RsolvHost.Hostile do
   ## The role, end to end
 
   @doc """
-  `:exec` rules for `spec.exec` that run TEST (the sandbox image's `docker
-  run`) with `--network <mode>` in place of `none`: a weakened build, for a
-  case's red control. Without the run arg alone the host refuses the side
-  (`Sidecar`'s namespace check reads TEST's NetworkMode, `{:sidecar,
-  :namespaces}`), so the second rule weakens that check too, answering
-  `none` for TEST's NetworkMode. Every other call goes on to the real exec.
+  `:exec` rules for `spec.exec`: a weakened build, for a case's red control.
+  TEST (the sandbox image's `docker run`) gets `network:` in place of
+  `--network none`, `dns:` in place of `--dns 127.0.0.1` and `ipc:` in place
+  of `--ipc private`, as given. The host would refuse that TEST (`Sidecar`'s
+  namespace check reads its IpcMode and NetworkMode, `{:sidecar,
+  :namespaces}`), so the check is weakened too: TEST's answer reads
+  `|private|none`. Every other call goes on to the real exec.
   """
-  @spec test_network(String.t()) :: [{(term() -> boolean()), (term() -> term())}]
-  def test_network(mode) do
+  @spec weaken(keyword()) :: [{(term() -> boolean()), (term() -> term())}]
+  def weaken(opts) do
     image = VerifyDocker.sandbox_image()
     namespaces = "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
+
+    swaps =
+      for {key, flag, was} <- [
+            {:network, "--network", "none"},
+            {:dns, "--dns", "127.0.0.1"},
+            {:ipc, "--ipc", "private"}
+          ],
+          value = opts[key],
+          do: {[flag, was], [flag, value]}
 
     [
       {fn {exe, args, _opts} ->
          exe == "docker" and match?(["run" | _], args) and image in args
        end,
        fn {exe, args, opts} ->
-         args = replace_pair(args, ["--network", "none"], ["--network", mode])
+         args = Enum.reduce(swaps, args, fn {old, new}, acc -> replace_pair(acc, old, new) end)
          RsolvHost.Exec.run(exe, args, opts)
        end},
       {fn {exe, args, _opts} ->
          exe == "docker" and match?(["inspect", "--format", ^namespaces, _], args)
        end,
        fn {exe, args, opts} ->
-         with {:ok, %{output: out} = result} <- RsolvHost.Exec.run(exe, args, opts),
-              do: {:ok, %{result | output: String.replace(out, "|" <> mode, "|none")}}
+         with {:ok, %{output: out} = result} <- RsolvHost.Exec.run(exe, args, opts) do
+           if String.contains?(out, "container:"),
+             do: {:ok, result},
+             else: {:ok, %{result | output: "|private|none\n"}}
+         end
        end}
     ]
   end
@@ -480,7 +605,7 @@ defmodule RsolvHost.Hostile do
   passing case (`:pass`, the default) or one failing (`:fail`). Also
   `services` (default: one Postgres 17 on 5432, alias `postgres`), `deps`
   (the role's, T10b's hooks), `test_prepare` (plan argvs) and `exec`
-  (FakeExec rules before the real exec, e.g. `test_network/1`). Answers
+  (FakeExec rules before the real exec, e.g. `weaken/1`). Answers
   `%{result:, body:, out:, probes: %{"red" => …, "green" => …}}`.
   """
   @spec run_v3(map(), map()) :: map()
