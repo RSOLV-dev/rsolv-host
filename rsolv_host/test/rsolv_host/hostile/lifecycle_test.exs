@@ -204,6 +204,10 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       got =
         Hostile.probes!(run.probes["red"], ["sidecar:second-server", "second", "primary"])
 
+      IO.puts(
+        "H8GAP result #{inspect(run.result)} error=#{inspect((run.body || %{})["error"])} red?=#{Map.has_key?(run.body || %{}, "red")}"
+      )
+
       body = run.body || %{}
 
       IO.puts(
@@ -226,6 +230,31 @@ defmodule RsolvHost.Hostile.LifecycleTest do
     record = fn
       %{side: "red", sidecar_ids: [id]} = arg, tag ->
         state = docker!(["inspect", "-f", @state, id])
+        t = System.monotonic_time(:millisecond)
+
+        IO.puts(
+          "H8GAP hook #{tag} #{inspect(arg[:step])} check=#{inspect(arg[:check])} t=#{t} state=#{state}"
+        )
+
+        if tag == :after and arg[:step] == :test do
+          spawn(fn ->
+            gap =
+              Enum.find_value(1..5000, fn _ ->
+                {out, _} = System.cmd("docker", ["inspect", "-f", "{{.State.Running}}", id])
+
+                if String.trim(out) != "true",
+                  do: System.monotonic_time(:millisecond) - t,
+                  else:
+                    (
+                      Process.sleep(2)
+                      nil
+                    )
+              end)
+
+            IO.puts("H8GAP exited #{inspect(gap)}ms after the :test hook's read")
+          end)
+        end
+
         send(test, {:h8, {tag, arg[:step], arg[:check], state}})
         if tag == :after, do: send(test, {:h8_armed, armed(arg.test_id)})
         :ok
