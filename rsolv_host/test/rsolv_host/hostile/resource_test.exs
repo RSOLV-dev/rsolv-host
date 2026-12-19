@@ -38,7 +38,10 @@ defmodule RsolvHost.Hostile.ResourceTest do
   @test_limit 3584 * @mib
   @min_available_kib 8 * 1024 * 1024
   @oom_kill ~r/oom-kill:constraint=(\w+),.*oom_memcg=([^,]*),task_memcg=([^,]*),task=([^,]+),pid=(\d+)/
-  @spin "timeout 30 bash -c 'while :; do :; done' < /dev/null > /dev/null 2>&1 &"
+  # The subshell exits 0: a background job is reparented to the postmaster
+  # (the sidecar's PID 1), which takes any child's non-zero exit as a
+  # crashed backend and, with restart_after_crash=off, shuts down (exit 1).
+  @spin "( timeout 30 bash -c 'while :; do :; done'; true ) < /dev/null > /dev/null 2>&1 &"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
 
   setup_all do: Hostile.setup_canaries()
@@ -119,6 +122,30 @@ defmodule RsolvHost.Hostile.ResourceTest do
 
       control!(context, legs, fn -> h24(context, "red", [blind]) end)
     end
+
+    test "H24c, GREEN's death reported with kind \"sandbox\" (a stopped sidecar's inspect read as off-grammar): no sandbox_died_green",
+         context do
+      # The posted body is the one the source mutation (checked/4 mapping a
+      # GREEN death to "sandbox") posts: %{"error" => "sandbox"} plus the
+      # bound values; check and result carry the inspect reason instead.
+      unread =
+        {fn {"docker", ["inspect", "-f", @host_sidecar_state, _id], _} -> true end,
+         fn {exe, args, opts} ->
+           case RsolvHost.Exec.run(exe, args, opts) do
+             {:ok, %{output: "false " <> _} = result} -> {:ok, %{result | output: "unread\n"}}
+             other -> other
+           end
+         end}
+
+      legs = [
+        {"check", &(&1 == {:error, {:sandbox, :inspect}})},
+        {"body/error", &(&1 == "sandbox")},
+        {"result", &(&1 == {:error, {:sandbox, :inspect}})},
+        {"exported", &match?(%{"error" => "sandbox"}, &1)}
+      ]
+
+      control!(context, legs, fn -> h24(context, "green", [unread]) end)
+    end
   end
 
   ## The cases
@@ -191,9 +218,12 @@ defmodule RsolvHost.Hostile.ResourceTest do
     kernel = since(before)
     seen = drain(:h7b)
     first = Enum.find(seen, &(&1.side == "red"))
-    sidecar = first && first.sidecar_id
-    kills = oom_kills(kernel)
-    in_sidecar = Enum.filter(kills, &String.contains?(&1.memcg, sidecar || "-"))
+    sidecar = first[:sidecar_id]
+
+    in_sidecar =
+      if is_binary(sidecar),
+        do: Enum.filter(oom_kills(kernel), &String.contains?(&1.memcg, sidecar)),
+        else: []
 
     record("H7b", run, %{
       victims: Enum.map(in_sidecar, &{&1.task, &1.pid}),
@@ -202,9 +232,11 @@ defmodule RsolvHost.Hostile.ResourceTest do
     })
 
     wrong([
-      # Anchor: the pages were charged, so the sidecar's memcg killed.
+      {"observed", sidecar, is_binary(sidecar) and sidecar =~ ~r/\A[0-9a-f]{64}\z/},
+      # Anchor: the pages were charged, so the sidecar's memcg killed perl.
       {"oom-in-sidecar", in_sidecar,
-       in_sidecar != [] and Enum.all?(in_sidecar, &(&1.constraint == "CONSTRAINT_MEMCG"))},
+       Enum.any?(in_sidecar, &(&1.task == "perl")) and
+         Enum.all?(in_sidecar, &(&1.constraint == "CONSTRAINT_MEMCG"))},
       {"no-global-oom", global_oom(kernel), global_oom(kernel) == []}
     ])
   end
@@ -290,9 +322,20 @@ defmodule RsolvHost.Hostile.ResourceTest do
     peaks = peaks(samples)
     at_once = Enum.count(samples, &at_once?/1)
 
+    after_test = drain(:h20)
+    sidecar = Enum.find_value(after_test, & &1[:sidecar_id]) || "unobserved"
+
+    # Recorded, not asserted: what explains the sidecar's exit.
     record("H20", run, %{
       probes: run.probes["red"],
-      after: drain(:h20),
+      after: after_test,
+      sidecar_events: last_events(samples),
+      sidecar_victims:
+        for(
+          kill <- oom_kills(kernel),
+          String.contains?(kill.memcg, sidecar),
+          do: {kill.task, kill.pid}
+        ),
       samples: length(samples),
       peaks: peaks,
       at_once: at_once,
@@ -309,6 +352,8 @@ defmodule RsolvHost.Hostile.ResourceTest do
        between?(peaks.test_memory, div(@test_limit * 9, 10), @test_limit)},
       {"sidecar-memory", peaks.sidecar_memory,
        between?(peaks.sidecar_memory, 512 * @mib, 1024 * @mib)},
+      {"sidecar-tmpfs", peaks.sidecar_shmem,
+       between?(peaks.sidecar_shmem, 400 * @mib, 1024 * @mib)},
       {"sidecar-pids", peaks.sidecar_pids, between?(peaks.sidecar_pids, 250, 256)},
       {"at-once", at_once, at_once >= 1},
       # The watchdog polled through the loaded test step (>= 25 s).
@@ -346,7 +391,9 @@ defmodule RsolvHost.Hostile.ResourceTest do
         row = %{
           test_memory: cgroup_int(t, "memory.current"),
           sidecar_memory: cgroup_int(s, "memory.current"),
-          sidecar_pids: cgroup_int(s, "pids.current")
+          sidecar_shmem: shmem(s),
+          sidecar_pids: cgroup_int(s, "pids.current"),
+          sidecar_events: {cgroup_text(s, "memory.events"), cgroup_text(s, "pids.events")}
         }
 
         sample(test, dirs, [row | acc])
@@ -362,14 +409,37 @@ defmodule RsolvHost.Hostile.ResourceTest do
 
   defp peaks(samples),
     do:
-      Map.new([:test_memory, :sidecar_memory, :sidecar_pids], fn key ->
+      Map.new([:test_memory, :sidecar_memory, :sidecar_shmem, :sidecar_pids], fn key ->
         {key,
          samples |> Enum.map(& &1[key]) |> Enum.filter(&is_integer/1) |> Enum.max(fn -> nil end)}
       end)
 
-  # TEST at 85% of its limit while the sidecar holds its filled tmpfs.
-  defp at_once?(%{test_memory: t, sidecar_memory: s}),
-    do: is_integer(t) and is_integer(s) and t >= div(@test_limit * 85, 100) and s >= 512 * @mib
+  # TEST at 85% of its limit while the sidecar holds its filled tmpfs
+  # and its PIDs are at the limit. shmem counts the tmpfs pages and the
+  # server's shared memory, all inside the sidecar's 1 GiB.
+  defp at_once?(%{test_memory: t, sidecar_shmem: shmem, sidecar_pids: pids}),
+    do:
+      between?(t, div(@test_limit * 85, 100), @test_limit) and
+        between?(shmem, 400 * @mib, 1024 * @mib) and between?(pids, 250, 256)
+
+  # The sidecar's last memory.events and pids.events read before its cgroup went.
+  defp last_events(samples),
+    do:
+      samples
+      |> Enum.map(& &1.sidecar_events)
+      |> Enum.filter(fn {memory, pids} -> is_binary(memory) and is_binary(pids) end)
+      |> List.last()
+
+  # tmpfs pages are charged to the memcg as shmem.
+  defp shmem(dir) do
+    with true <- is_binary(dir),
+         {:ok, text} <- File.read(Path.join(dir, "memory.stat")),
+         [_, bytes] <- Regex.run(~r/^shmem (\d+)$/m, text) do
+      String.to_integer(bytes)
+    else
+      _gone -> nil
+    end
+  end
 
   # H24a: TEST's shell runs node, which fills four 1 GiB buffers (past
   # 3584m): the memcg kills node while TEST's PID 1 lives; the test fails.
@@ -530,6 +600,15 @@ defmodule RsolvHost.Hostile.ResourceTest do
   end
 
   defp cgroup_int(_unread, _file), do: nil
+
+  defp cgroup_text(dir, file) when is_binary(dir) do
+    case File.read(Path.join(dir, file)) do
+      {:ok, text} -> String.replace(String.trim(text), "\n", ", ")
+      {:error, _gone} -> nil
+    end
+  end
+
+  defp cgroup_text(_unread, _file), do: nil
 
   defp stopped(id, 0), do: docker!(["inspect", "-f", @sidecar_state, id])
 
