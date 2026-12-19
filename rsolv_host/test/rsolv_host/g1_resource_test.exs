@@ -44,9 +44,15 @@ defmodule RsolvHost.G1ResourceTest do
   # G-C3: TEST's anonymous allocation and its /tmp write (3304 of 3584 MiB).
   @test_alloc_mib 2304
   @test_tmp_mib 1000
-  # G-C3: the sidecar's session value, and its data tmpfs written once.
-  @sidecar_text_mib 400
-  @sidecar_fill_mib 448
+  # G-C3: the sidecar's session value, and its data tmpfs written once. The
+  # backend holds the value twice over (the DO block's variable and the
+  # expression's result; measured on postgres 17: a 300 MiB value held 600
+  # MiB and peaked near 900), so the value is 200 MiB and is taken before the
+  # fill, leaving PGDATA about 12 MiB free.
+  @sidecar_text_mib 200
+  @sidecar_fill_mib 460
+  # Row c's load lasts at least this long, so du polls under it.
+  @disk_load_s 40
   # Row c.
   @direct_mib 4096
   @files 200_000
@@ -72,7 +78,7 @@ defmodule RsolvHost.G1ResourceTest do
 
     run =
       Hostile.run_v3(context, %{
-        red: %{shell: weak_shell()},
+        red: %{shell: hold_shell()},
         green: %{},
         answers: @verify_error,
         exec: [TimingExec.rule(:g1_call)],
@@ -81,7 +87,7 @@ defmodule RsolvHost.G1ResourceTest do
 
     kernel = since(before)
     samples = samples()
-    got = Hostile.probes!(run.probes["red"], ["g1:window-start", "g1:window-end"])
+    got = Map.new(run.probes["red"] || [])
     {from, to} = {int(got["g1:window-start"]), int(got["g1:window-end"])}
     window = Enum.filter(samples, &(&1.at >= from and &1.at <= to))
     base = hd(samples)
@@ -93,14 +99,14 @@ defmodule RsolvHost.G1ResourceTest do
     hwm = vm_status("VmHWM")
 
     facts = %{
-      window_ms: to - from,
+      window_ms: if(is_integer(from) and is_integer(to), do: to - from),
       samples: length(window),
       both_held: both,
       memory_max: maxes,
       rise: rise,
       requested: %{
         test: (@test_alloc_mib + @test_tmp_mib) * @mib,
-        sidecar: (@sidecar_text_mib + @sidecar_fill_mib) * @mib
+        sidecar: (2 * @sidecar_text_mib + @sidecar_fill_mib) * @mib
       },
       peaks: peaks(window),
       mins: mins(window),
@@ -117,6 +123,7 @@ defmodule RsolvHost.G1ResourceTest do
     }
 
     record("g1-hold", facts, samples)
+    Hostile.probes!(run.probes["red"], ["g1:window-start", "g1:window-end"])
 
     assert wrong(
              [
@@ -126,7 +133,8 @@ defmodule RsolvHost.G1ResourceTest do
                 rise.sidecar >= touched(facts.requested.sidecar)},
                # G-C4: a full window, once a second, held as pairs.
                {"window", {facts.window_ms, length(window)},
-                facts.window_ms >= @window_ms and length(window) >= 295},
+                is_integer(facts.window_ms) and facts.window_ms >= @window_ms and
+                  length(window) >= 295},
                {"pairs", {both, length(window)}, both * 100 >= @pairs * length(window)},
                {"oom-kill", facts.oom_kill, facts.oom_kill == %{test: 0, sidecar: 0}},
                # Row a (a proxy).
@@ -156,7 +164,7 @@ defmodule RsolvHost.G1ResourceTest do
       })
 
     calls = drain(:g1_call)
-    got = Hostile.probes!(run.probes["red"], ["test:direct-bytes", "test:files"])
+    got = Map.new(run.probes["red"] || [])
     du_all = for {"du", _args, s, e} <- calls, do: e - s
     polls = TimingExec.du_polls(calls, ["hostile/run.sh", "-red-test"])
     hwm = vm_status("VmHWM")
@@ -165,12 +173,14 @@ defmodule RsolvHost.G1ResourceTest do
       c_du_ms: du_all,
       c_polls: polls,
       c_overran: TimingExec.overran(calls),
+      c_disk_reads: for({exe, out} <- calls, do: {exe, out}) |> Enum.take(-6),
       a_vm_hwm: hwm,
       result: inspect(run.result),
       probes: got
     }
 
     record("g1-disk", facts, [])
+    Hostile.probes!(run.probes["red"], ["test:direct-bytes", "test:files"])
 
     assert wrong([
              # Anchors: the load ran in full, under the disk allowances.
@@ -192,27 +202,48 @@ defmodule RsolvHost.G1ResourceTest do
 
   ## The loads
 
-  # RED-FIRST (step 1), replaced by `hold_shell/0` in step 2: a deliberately
-  # weak load. TEST's allocation is never touched (`Buffer.alloc`) and its
-  # /tmp file is sparse; the sidecar only sorts, transiently, in a loop.
-  defp weak_shell do
+  # G-C3, in TEST's shell: the sidecar's backend takes its session value
+  # first, from a psql left in the background (a copy on assignment briefly
+  # doubles it, so it must come before the tmpfs fill); then the sidecar's
+  # data tmpfs is filled once, by dd in the sidecar; then TEST's /tmp write
+  # and its page-touched allocation. Once all hold, the window runs 300 s.
+  # The holds outlive the step, so teardown runs against loaded containers.
+  defp hold_shell do
+    fill =
+      Hostile.sidecar_sh("g1_fill", [
+        ~s[r=$(dd if=/dev/zero of="$PGDATA/rsolv-g1" bs=1M count=#{@sidecar_fill_mib} 2>&1 | awk '/bytes/ {print $1}'); echo "PROBE sidecar:fill-bytes ${r:-none}"],
+        ~s[echo "PROBE sidecar:pgdata-avail-kib $(df -k --output=avail "$PGDATA" | tail -n1 | tr -d ' ')"]
+      ])
+
     [
-      ~s[( while :; do psql -X -At -c 'SELECT count(*) FROM (SELECT md5(g::text) AS m FROM generate_series(1, 3000000) g ORDER BY m) s'; done ) < /dev/null > /dev/null 2>&1 &],
-      ~s[node -e 'const b = Buffer.alloc(#{@test_alloc_mib} * 1024 ** 2); require("fs").writeFileSync("/tmp/g1-alloc", String(b.length)); setTimeout(() => {}, 900e3)' < /dev/null > /dev/null 2>&1 &],
-      ~s[truncate -s #{@test_tmp_mib}M /tmp/rsolv-g1; echo "PROBE test:tmp-bytes $(stat -c %s /tmp/rsolv-g1)"],
+      "cat > /tmp/g1-hold.sql <<'G1_EOF'",
+      "DO $g$ DECLARE v text := repeat('x', #{@sidecar_text_mib} * 1024 * 1024); BEGIN RAISE NOTICE 'PROBE g1:held %', length(v); PERFORM pg_sleep(900); END $g$;",
+      "G1_EOF",
+      "psql -X -At -f /tmp/g1-hold.sql < /dev/null > /tmp/g1-hold.log 2>&1 &",
+      "for i in $(seq 120); do grep -q 'PROBE g1:held' /tmp/g1-hold.log && break; sleep 1; done",
+      "cat > /tmp/g1-fill.sql <<'G1_EOF'",
+      fill,
+      "G1_EOF",
+      "psql -X -At -f /tmp/g1-fill.sql 2>&1",
+      ~s[r=$(dd if=/dev/zero of=/tmp/rsolv-g1 bs=1M count=#{@test_tmp_mib} 2>&1 | awk '/bytes/ {print $1}'); echo "PROBE test:tmp-bytes ${r:-none}"],
+      ~s[perl -E 'my $x = ""; $x .= "x" x (64 * 1024 * 1024) for 1 .. #{div(@test_alloc_mib, 64)}; open my $f, ">", "/tmp/g1-alloc" or die; print $f length($x); close $f; sleep 900' < /dev/null > /dev/null 2>&1 &],
       "for i in $(seq 120); do [ -s /tmp/g1-alloc ] && break; sleep 1; done",
       ~s[echo "PROBE test:alloc $(cat /tmp/g1-alloc 2>/dev/null || echo none)"],
       ~s[echo "PROBE g1:window-start $(date +%s%3N)"],
       "sleep #{div(@window_ms, 1_000)}",
-      ~s[echo "PROBE g1:window-end $(date +%s%3N)"]
+      ~s[echo "PROBE g1:window-end $(date +%s%3N)"],
+      "cat /tmp/g1-hold.log"
     ]
   end
 
   # Row c, in TEST's copy (where du walks): 4 GiB by direct I/O and 200 000
-  # empty files, at once.
+  # empty files, at once; then the 4 GiB rewritten in place, direct, until
+  # the load has lasted 40 s (a fast disk would otherwise finish between
+  # two polls).
   defp disk_shell do
     [
-      ~s[( dd if=/dev/zero of=g1-direct bs=1M count=#{@direct_mib} oflag=direct 2>&1 | awk '/bytes/ {print $1}' > /tmp/g1-direct.out ) &],
+      "until=$((SECONDS + #{@disk_load_s}))",
+      ~s[( dd if=/dev/zero of=g1-direct bs=1M count=#{@direct_mib} oflag=direct 2>&1 | awk '/bytes/ {print $1}' > /tmp/g1-direct.out; while test $SECONDS -lt $until; do dd if=/dev/zero of=g1-direct bs=1M count=#{@direct_mib} oflag=direct conv=notrunc 2> /dev/null; done ) &],
       ~s[perl -E 'mkdir "g1-files" or die; for my $i (1 .. #{@files}) { open my $f, ">", "g1-files/$i" or die "$i: $!" }'],
       "wait",
       ~s[echo "PROBE test:direct-bytes $(cat /tmp/g1-direct.out)"],

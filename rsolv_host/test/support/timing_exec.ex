@@ -4,7 +4,8 @@ defmodule RsolvHost.TimingExec do
   `RsolvHost.FakeExec` rule, put before `RsolvHost.VerifyDocker.verify/4`'s
   real exec, that runs every `du`, `df` and TEST exec (`docker exec -i`) for
   real and sends the test `{tag, {exe, args, start_ms, end_ms}}` (monotonic
-  milliseconds); and the readers of what it sent.
+  milliseconds), then for `du` and `df` also `{tag, {exe, output}}`; and the
+  readers of what it sent.
   """
 
   @typedoc "One timed call: `{exe, args, start_ms, end_ms}`."
@@ -22,6 +23,11 @@ defmodule RsolvHost.TimingExec do
        start = System.monotonic_time(:millisecond)
        result = RsolvHost.Exec.run(exe, args, opts)
        send(test, {tag, {exe, args, start, System.monotonic_time(:millisecond)}})
+
+       with true <- exe in ["du", "df"],
+            {:ok, %{output: out}} <- result,
+            do: send(test, {tag, {exe, out}})
+
        result
      end}
   end
