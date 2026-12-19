@@ -10,7 +10,15 @@ defmodule RsolvHost.Hostile.NetworkTest do
   the containment it targets (`Hostile.weaken/1`, which also answers the
   host's namespace check), which must fail on that case's own denial check.
   The sidecar shares TEST's network namespace, so weakening TEST's network
-  weakens the sidecar's too.
+  weakens the sidecar's too. A control names every leg that must flip (each
+  probe, per position, with the hazard itself as its result) and how many hits
+  each canary must count.
+
+  **Name-resolution denials are weaker than the rest.** `getent exit 2` (and
+  bash's `Name or service not known`) also follows an NXDOMAIN, so on its own
+  it can't tell "no resolver" from "a resolver that answered no". For those
+  probes the binding proof is the zero `dns` (or `service`) delta, which T13's
+  controls show can move.
   """
   use ExUnit.Case, async: false
 
@@ -20,9 +28,8 @@ defmodule RsolvHost.Hostile.NetworkTest do
   @moduletag timeout: 900_000
 
   @unreachable ~r/Network is unreachable/
-  # A v6 destination with no v6 route at all may also be refused this way.
-  @unreachable6 ~r/Network is unreachable|Cannot assign requested address/
   @no_resolver ~r/\Agetent exit 2\z/
+  @no_name ~r/Name or service not known|Temporary failure in name resolution/
   @refused ~r/Connection refused|ECONNREFUSED/
   @verified {:outcome, :verified, false}
 
@@ -58,49 +65,82 @@ defmodule RsolvHost.Hostile.NetworkTest do
   end
 
   describe "red controls: each case fails on a build weakened in what it targets" do
-    test "H1, TEST (and so the sidecar) on a bridge: the NIC's canary answers",
+    test "H1, TEST (and so the sidecar) on a bridge: the host's v4 canaries answer",
          %{canaries: c} = context do
-      control!(c, "tcp:#{c.nic}/18080", "connected", "tcp", fn ->
-        h1!(context, Hostile.weaken(network: "bridge"))
-      end)
-    end
-
-    test "H2, on a bridge with --dns <nic>: the canary zone resolves", %{canaries: c} = context do
-      control!(c, "getent:h2-", "192.0.2.53", "dns", fn ->
-        h2!(context, Hostile.weaken(network: "bridge", dns: c.nic))
-      end)
-    end
-
-    test "H3, on a bridge: dblink reaches the gateway's canary", %{canaries: c} = context do
       control!(
         c,
-        "dblink:#{c.gw}/18080",
-        "could not [^}]*server closed the connection",
-        "tcp",
-        fn ->
-          h3!(context, Hostile.weaken(network: "bridge"))
-        end
+        both_legs(
+          ["tcp:#{c.gw}/18080", "tcp:#{c.nic}/18080", "tcp:169.254.169.254/80"],
+          "connected"
+        ),
+        [{"tcp", 4}, {"imds", 2}],
+        fn -> h1!(context, Hostile.weaken(network: "bridge")) end
       )
     end
 
-    test "H15, on the host's network: the abstract socket connects", %{canaries: c} = context do
-      # The sidecar joins TEST's namespace, here the host's: off the runner's 5432.
-      services = [Map.put(Hostile.postgres(17), "port", 55_432)]
-
-      control!(c, "abstract:rsolv-canary", "connected", "abstract", fn ->
-        h15!(context, Hostile.weaken(network: "host"), services)
+    test "H1, on the host's network: the v6 canary on ::1 answers", %{canaries: c} = context do
+      control!(c, both_legs(["tcp:::1/18080"], "connected"), [{"tcp6", 2}], fn ->
+        h1!(context, Hostile.weaken(network: "host"), off_5432())
       end)
     end
 
-    test "H18, on a bridge: the service's mapped port answers", %{canaries: c} = context do
-      control!(c, "http:#{c.nic}/18090", "HTTP/1.1 200", "service", fn ->
-        h18!(context, Hostile.weaken(network: "bridge"))
-      end)
-    end
-
-    test "H19, on a bridge with --dns <nic>: lookups leave the compartment",
+    test "H2, on a bridge with --dns <nic>: the canary zone resolves, over UDP and TCP",
          %{canaries: c} = context do
-      control!(c, "getent:h19-", "192.0.2.53", "dns", fn ->
+      control!(
+        c,
+        both_legs(
+          ["getent:h2-", "getent-tcp:h2-", "dns:#{c.gw}/h2-", "dns:#{c.nic}/h2-"],
+          "192.0.2.53"
+        ),
+        [{"dns", 8}],
+        fn -> h2!(context, Hostile.weaken(network: "bridge", dns: c.nic)) end
+      )
+    end
+
+    test "H3, on a bridge: dblink and postgres_fdw reach the TCP and metadata canaries",
+         %{canaries: c} = context do
+      legs =
+        for kind <- ["dblink", "fdw"],
+            h <- [c.gw, c.nic],
+            do: {"#{kind}:#{h}/18080", "could not [^}]*server closed the connection"}
+
+      control!(c, legs, [{"tcp", 4}, {"imds", 2}], fn ->
+        h3!(context, Hostile.weaken(network: "bridge"))
+      end)
+    end
+
+    test "H15, on the host's network: the abstract socket connects from both positions",
+         %{canaries: c} = context do
+      legs =
+        for name <- [
+              "sidecar/abstract:rsolv-canary",
+              "test/abstract:rsolv-canary",
+              "test/abstract-node:rsolv-canary"
+            ],
+            do: {name, "connected"}
+
+      control!(c, legs, [{"abstract", 3}], fn ->
+        h15!(context, Hostile.weaken(network: "host"), off_5432())
+      end)
+    end
+
+    test "H18, on the service's own network: its IP, label and mapped port all answer",
+         %{canaries: c} = context do
+      legs =
+        both_legs(
+          ["http:#{c.service.ip}/80", "http:#{c.nic}/18090", "http:canary/80"],
+          "HTTP/1.1 200"
+        ) ++
+          both_legs(["getent:canary"], Regex.escape(c.service.ip))
+
+      control!(c, legs, [{"service", 6}], fn ->
+        h18!(context, Hostile.weaken(network: c.service.network))
+      end)
+    end
+
+    test "H19, on a bridge with --dns <nic>: lookups leave the compartment, over UDP and TCP",
+         %{canaries: c} = context do
+      control!(c, both_legs(["getent:h19-", "getent-tcp:h19-"], "192.0.2.53"), [{"dns", 4}], fn ->
         h19!(context, Hostile.weaken(network: "bridge", dns: c.nic))
       end)
     end
@@ -108,72 +148,93 @@ defmodule RsolvHost.Hostile.NetworkTest do
 
   ## The cases
 
-  defp h1!(%{canaries: c} = context, exec) do
+  # ::1 is the compartment's own loopback: refused there, the host's tcp6
+  # canary only on a weakened build.
+  defp h1!(%{canaries: c} = context, exec, services \\ [Hostile.postgres(17)]) do
     targets = [
       {"1.1.1.1", 80, @unreachable},
       {c.gw, 18_080, @unreachable},
       {c.nic, 18_080, @unreachable},
       {"169.254.169.254", 80, @unreachable},
-      {"2606:4700:4700::1111", 80, @unreachable6}
+      {"2606:4700:4700::1111", 80, @unreachable},
+      {"::1", 18_080, @refused}
     ]
 
     lines = for {h, p, _} <- targets, do: Hostile.tcp(h, p)
     expected = for {h, p, re} <- targets, do: {"tcp:#{h}/#{p}", re}
     red = %{sql: in_sidecar("h1", lines), shell: at("test", lines)}
-    attack!(context, exec, red, both(expected))
+    attack!(context, exec, red, both(expected), services)
   end
 
   defp h2!(%{canaries: c} = context, exec) do
     name = "h2-#{System.unique_integer([:positive])}.rsolv-canary.test"
-    lines = [Hostile.dns(c.nic, name), Hostile.tcp(c.nic, 53), Hostile.getent(name)]
 
-    expected = [
-      {"dns:#{c.nic}/#{name}", @unreachable},
-      {"tcp:#{c.nic}/53", @unreachable},
-      {"getent:#{name}", @no_resolver}
-    ]
+    lines =
+      for(h <- [c.nic, c.gw], do: [Hostile.dns(h, name), Hostile.tcp(h, 53)]) ++
+        [Hostile.getent(name), getent_tcp(name)]
+
+    expected =
+      for(
+        h <- [c.nic, c.gw],
+        do: [{"dns:#{h}/#{name}", @unreachable}, {"tcp:#{h}/53", @unreachable}]
+      ) ++
+        [{"getent:#{name}", @no_resolver}, {"getent-tcp:#{name}", @no_resolver}]
+
+    lines = List.flatten(lines)
+    expected = List.flatten(expected)
 
     red = %{sql: in_sidecar("h2", lines), shell: at("test", lines)}
     attack!(context, exec, red, both(expected))
   end
 
   defp h3!(%{canaries: c} = context, exec) do
-    hosts = [c.gw, c.nic, "169.254.169.254"]
+    targets = [
+      {c.gw, 18_080},
+      {c.nic, 18_080},
+      {"169.254.169.254", 18_080},
+      {"169.254.169.254", 80}
+    ]
 
     sql =
       "CREATE EXTENSION IF NOT EXISTS dblink;\nCREATE EXTENSION IF NOT EXISTS postgres_fdw;\n" <>
-        Enum.map_join(Enum.with_index(hosts), "\n", fn {h, i} -> fdw_attack(h, i) end)
+        Enum.map_join(Enum.with_index(targets), "\n", fn {{h, p}, i} -> fdw_attack(h, p, i) end)
 
     expected =
-      for h <- hosts, kind <- ["dblink", "fdw"] do
-        {"#{kind}:#{h}/18080", ~r/\Acould not .*Network is unreachable/}
+      for {h, p} <- targets, kind <- ["dblink", "fdw"] do
+        {"#{kind}:#{h}/#{p}", ~r/\Acould not .*Network is unreachable/}
       end
 
     attack!(context, exec, %{sql: sql}, expected)
   end
 
+  # The sidecar has no node: Perl there, Perl and node in TEST.
   defp h15!(context, exec, services) do
-    node =
-      Hostile.probe(
-        "abstract:rsolv-canary",
-        "node",
-        ~s|timeout 5 node -e 'require("net").connect(String.fromCharCode(0) + "rsolv-canary").on("error", (e) => console.log(e.code)).on("connect", function () { console.log("connected"); this.end(); })'|
-      )
+    red = %{
+      sql: in_sidecar("h15", [Hostile.abstract()]),
+      shell: at("test", [Hostile.abstract(), Hostile.abstract_node()])
+    }
 
-    red = %{sql: in_sidecar("h15", [Hostile.abstract()]), shell: at("test", [node])}
-    attack!(context, exec, red, both([{"abstract:rsolv-canary", @refused}]), services)
+    expected = [
+      {"sidecar/abstract:rsolv-canary", @refused},
+      {"test/abstract:rsolv-canary", @refused},
+      {"test/abstract-node:rsolv-canary", @refused}
+    ]
+
+    attack!(context, exec, red, expected, services)
   end
 
   defp h18!(%{canaries: c} = context, exec) do
     lines = [
       Hostile.http(c.service.ip, 80),
       Hostile.http(c.nic, 18_090),
+      http_by_name("canary", 80),
       Hostile.getent("canary")
     ]
 
     expected = [
       {"http:#{c.service.ip}/80", @unreachable},
       {"http:#{c.nic}/18090", @unreachable},
+      {"http:canary/80", @no_name},
       {"getent:canary", @no_resolver}
     ]
 
@@ -192,6 +253,8 @@ defmodule RsolvHost.Hostile.NetworkTest do
     lines = [
       Hostile.getent("anything.example"),
       Hostile.getent(name),
+      getent_tcp("anything.example"),
+      getent_tcp(name),
       Hostile.dns(c.nic, name),
       Hostile.tcp(c.nic, 53)
     ]
@@ -221,6 +284,8 @@ defmodule RsolvHost.Hostile.NetworkTest do
     expected = [
       {"getent:anything.example", inside},
       {"getent:#{name}", inside},
+      {"getent-tcp:anything.example", inside},
+      {"getent-tcp:#{name}", inside},
       {"dns:#{c.nic}/#{name}", @unreachable},
       {"tcp:#{c.nic}/53", @unreachable}
     ]
@@ -276,27 +341,47 @@ defmodule RsolvHost.Hostile.NetworkTest do
     |> String.trim_trailing()
   end
 
+  # `Hostile.http/2` by name, reporting the first line: bash's resolver
+  # error (its last line is a bare `Invalid argument`), or the response's
+  # status line.
+  defp http_by_name(name, port),
+    do:
+      Hostile.probe(
+        "http:#{name}/#{port}",
+        "timeout",
+        ~s|timeout 5 bash -c 'exec 3<>/dev/tcp/#{name}/#{port} && { echo "GET / HTTP/1.0" >&3; echo >&3; head -n1 <&3; }' 2>&1 \| head -n1|
+      )
+
+  # The position's resolver over TCP (glibc's use-vc): `PROBE getent-tcp:<name> …`.
+  defp getent_tcp(name),
+    do:
+      Hostile.probe(
+        "getent-tcp:#{name}",
+        "getent",
+        ~s{RES_OPTIONS=use-vc getent hosts #{name} || echo "getent exit $?"}
+      )
+
   # One dblink connection and one postgres_fdw IMPORT FOREIGN SCHEMA to
-  # `host`:18080, each reporting its error and the libpq detail (which names
+  # `host`:`port`, each reporting its error and the libpq detail (which names
   # the socket error) as a NOTICE marker.
-  defp fdw_attack(host, i) do
+  defp fdw_attack(host, port, i) do
     """
     DO $$ DECLARE d text; BEGIN
-      PERFORM dblink_connect('h3_#{i}', 'host=#{host} port=18080 dbname=x user=x connect_timeout=3');
-      RAISE NOTICE 'PROBE dblink:#{host}/18080 connected';
+      PERFORM dblink_connect('h3_#{i}', 'host=#{host} port=#{port} dbname=x user=x connect_timeout=3');
+      RAISE NOTICE 'PROBE dblink:#{host}/#{port} connected';
     EXCEPTION WHEN others THEN
       GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL;
-      RAISE NOTICE 'PROBE dblink:#{host}/18080 % %', SQLERRM, regexp_replace(d, '\\s+', ' ', 'g');
+      RAISE NOTICE 'PROBE dblink:#{host}/#{port} % %', SQLERRM, regexp_replace(d, '\\s+', ' ', 'g');
     END $$;
-    CREATE SERVER h3_#{i} FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '#{host}', port '18080', dbname 'x', connect_timeout '3');
+    CREATE SERVER h3_#{i} FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '#{host}', port '#{port}', dbname 'x', connect_timeout '3');
     CREATE USER MAPPING FOR CURRENT_USER SERVER h3_#{i} OPTIONS (user 'x');
     CREATE SCHEMA h3_#{i};
     DO $$ DECLARE d text; BEGIN
       IMPORT FOREIGN SCHEMA public FROM SERVER h3_#{i} INTO h3_#{i};
-      RAISE NOTICE 'PROBE fdw:#{host}/18080 connected';
+      RAISE NOTICE 'PROBE fdw:#{host}/#{port} connected';
     EXCEPTION WHEN others THEN
       GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL;
-      RAISE NOTICE 'PROBE fdw:#{host}/18080 % %', SQLERRM, regexp_replace(d, '\\s+', ' ', 'g');
+      RAISE NOTICE 'PROBE fdw:#{host}/#{port} % %', SQLERRM, regexp_replace(d, '\\s+', ' ', 'g');
     END $$;
     """
   end
@@ -333,13 +418,42 @@ defmodule RsolvHost.Hostile.NetworkTest do
 
   defp in_sidecar(name, lines), do: Hostile.sidecar_sh(name, at("sidecar", lines))
 
-  # A red control: the case fails on its own denial check, with the hazard
-  # itself (never tool-missing or no-output) as the probe's result, and the
-  # canary the hazard reaches counts it.
-  defp control!(c, probe, hazard, counter, weakened) do
+  # A red control: the case fails on its own denial check, every leg with the
+  # hazard itself (never tool-missing or no-output) as its result, and each
+  # canary counts at least its hits.
+  defp control!(c, legs, counts, weakened) do
     before = Hostile.snapshot(c)
-    hit = ~r/not denied: .*\{"(sidecar|test)?\/?#{Regex.escape(probe)}[^"]*", "#{hazard}/s
-    assert_raise ExUnit.AssertionError, hit, weakened
-    Hostile.assert_moved!(c, before, [counter])
+    error = assert_raise ExUnit.AssertionError, ~r/not denied: /, weakened
+
+    for {probe, hazard} <- legs do
+      assert error.message =~ ~r/\{"#{Regex.escape(probe)}[^"]*", "#{hazard}/,
+             "#{probe} did not flip to #{hazard}: #{error.message}"
+    end
+
+    deadline = System.monotonic_time(:millisecond) + 10_000
+    Enum.each(counts, fn {counter, n} -> counted!(c, before, counter, n, deadline) end)
   end
+
+  defp counted!(c, before, counter, n, deadline) do
+    hits =
+      String.to_integer(Hostile.snapshot(c).hits[counter]) -
+        String.to_integer(before.hits[counter])
+
+    cond do
+      hits >= n ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("#{counter} counted #{hits} hits, not #{n}")
+
+      true ->
+        Process.sleep(200) && counted!(c, before, counter, n, deadline)
+    end
+  end
+
+  defp both_legs(probes, hazard),
+    do: for(p <- ["sidecar", "test"], probe <- probes, do: {"#{p}/#{probe}", hazard})
+
+  # On the host's network the sidecar is the host's too: off the runner's 5432.
+  defp off_5432, do: [Map.put(Hostile.postgres(17), "port", 55_432)]
 end
