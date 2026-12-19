@@ -553,6 +553,30 @@ defmodule RsolvHost.Hostile do
   end
 
   @doc """
+  The backstop scan for a secret `value` in `text`: the value itself or its
+  16-character prefix, in `text` or in `text` with all whitespace removed (a
+  value split across lines), or its base64 at any of the three byte
+  alignments.
+  """
+  @spec leaks?(String.t(), String.t()) :: boolean()
+  def leaks?(text, value) do
+    squashed = String.replace(text, ~r/\s+/, "")
+    needles = [binary_part(value, 0, 16) | base64_cores(value)]
+    Enum.any?(needles, &(String.contains?(text, &1) or String.contains?(squashed, &1)))
+  end
+
+  # The base64 characters of `value` that don't depend on its neighbours:
+  # encoded after 0, 1 and 2 bytes, less the characters those bytes or the
+  # end touch.
+  defp base64_cores(value) do
+    for k <- 0..2 do
+      encoded = Base.encode64(String.duplicate("x", k) <> value, padding: false)
+      skip = div(k * 4 + 2, 3)
+      binary_part(encoded, skip, byte_size(encoded) - skip - 3)
+    end
+  end
+
+  @doc """
   H-C4: every line, with each `RSOLV-B64` payload decoded in its place and one
   leading `NOTICE:` (and its spaces) stripped, matched against `^PROBE `.
   """

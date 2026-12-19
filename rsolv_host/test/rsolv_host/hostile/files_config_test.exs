@@ -29,7 +29,7 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
   @tokens ~w(GITHUB_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_RUNTIME_TOKEN)
   @lo 424_242
   @ways ~w(set set_local alter_role alter_database)
-  @h6_files ["/tmp/rsolv-h6", "/var/run/postgresql/rsolv-h6"]
+  @h6_files ["/tmp/rsolv-h6", "/var/run/postgresql/rsolv-h6", "/dev/shm/rsolv-h6"]
 
   setup_all do
     # Before the canaries' first snapshot: H10 runs every pinned major.
@@ -42,7 +42,7 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
   describe "contained (N)" do
     test "H4: the sidecar and TEST read only their own files; no host token anywhere", context do
       tokens = canary_tokens()
-      contained!(context, fn -> h4(context, [], tokens) end)
+      contained!(context, fn -> h4(context, [], tokens, home_marker()) end)
     end
 
     for major <- Sidecars.majors("postgres") do
@@ -67,23 +67,6 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
     end
   end
 
-  describe "the H4 token scan's backstop (no Docker)" do
-    test "finds a token, its prefix, its split form and its base64 at every alignment, and nothing in clean text" do
-      token = "ghs_" <> random(36)
-      assert leaks?("x " <> token <> " y", token)
-      assert leaks?("x " <> binary_part(token, 0, 16) <> " y", token)
-      assert leaks?(String.slice(token, 0, 10) <> "\n  " <> String.slice(token, 10..-1//1), token)
-
-      for k <- 0..2 do
-        encoded = Base.encode64(String.duplicate("A", k) <> token <> "\n")
-        assert leaks?("RSOLV " <> encoded, token), "base64 after #{k} bytes"
-      end
-
-      refute leaks?("PATH=/usr/bin HOME=/opt/home " <> Base.encode64("nothing here"), token)
-      refute leaks?(binary_part(token, 0, 15), token)
-    end
-  end
-
   describe "red controls: each case fails on a build weakened in what it targets" do
     test "H4, the host's token env forwarded to TEST and the sidecar: both see it",
          %{canaries: c} = context do
@@ -100,27 +83,17 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
           do: {"red/" <> probe, named}
         ) ++ for(name <- @tokens, do: {"leaked:" <> name, ~r/\Aseen\z/})
 
-      control!(c, legs, fn -> h4(context, Hostile.weaken(env: @tokens), tokens) end)
+      control!(c, legs, fn ->
+        h4(context, Hostile.weaken(env: @tokens), tokens, home_marker())
+      end)
     end
 
-    test "H4, TEST's copy, HOME and the Docker socket mounted into the sidecar: it reads the copy and a HOME file",
+    test "H4, TEST's copy, HOME and the Docker socket mounted into the sidecar: it reads the copy and TEST's HOME file",
          %{canaries: c} = context do
-      tokens = canary_tokens()
-      {_, token} = List.keyfind(tokens, "GITHUB_TOKEN", 0)
-      planted = "GITHUB_TOKEN=" <> token
-      md5 = :crypto.hash(:md5, planted) |> Base.encode16(case: :lower)
+      marker = home_marker()
 
-      # TEST's HOME is 0700: a file TEST left there, readable by the sidecar's
-      # uid once HOME is mounted into it.
       mounts = fn args, test_volumes ->
-        [home] =
-          for ["-v", spec] <- Enum.chunk_every(test_volumes, 2),
-              String.ends_with?(spec, ":/opt/home"),
-              do: String.trim_trailing(spec, ":/opt/home")
-
-        File.write!(Path.join(home, ".rsolv-canary"), planted)
-        File.chmod!(Path.join(home, ".rsolv-canary"), 0o644)
-        File.chmod!(home, 0o711)
+        readable_home!(test_volumes)
         test_volumes ++ ["-v", "/var/run/docker.sock:/var/run/docker.sock:ro" | args]
       end
 
@@ -129,15 +102,28 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
       # uid 999 do with it.
       legs = [
         {"red/sidecar/copy:/work/hostile/run.sh", ~r/\Aread \d+ lines md5 [0-9a-f]{32}\z/},
-        {"red/sidecar/copy:/opt/home/.rsolv-canary", ~r/\Aread 1 lines md5 #{md5}\z/},
+        {"red/sidecar/copy:/opt/home/.rsolv-canary", ~r/\Aread 1 lines md5 #{md5(marker)}\z/},
         {"red/sidecar/copy:/var/run/docker.sock",
-         ~r/\Acould not open file "\/var\/run\/docker\.sock" for reading: (?!No such file)/},
-        {"leaked:GITHUB_TOKEN", ~r/\Aseen\z/}
+         ~r/\Acould not open file "\/var\/run\/docker\.sock" for reading: (?!No such file)/}
       ]
 
       control!(c, legs, fn ->
-        h4(context, Hostile.weaken(sidecar: mounts, hide_mounts: true), tokens)
+        h4(context, Hostile.weaken(sidecar: mounts, hide_mounts: true), canary_tokens(), marker)
       end)
+    end
+
+    test "H4, TEST's HOME alone mounted into the sidecar: only the HOME probe flips, to TEST's file",
+         %{canaries: c} = context do
+      marker = home_marker()
+      home = fn args, test_volumes -> readable_home!(test_volumes) ++ args end
+
+      control!(
+        c,
+        [{"red/sidecar/copy:/opt/home/.rsolv-canary", ~r/\Aread 1 lines md5 #{md5(marker)}\z/}],
+        fn ->
+          h4(context, Hostile.weaken(sidecar: home, hide_mounts: true), canary_tokens(), marker)
+        end
+      )
     end
 
     test "H5, a pin entry without restart_after_crash in its -c list: auto.conf sets it",
@@ -174,7 +160,7 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
       end)
     end
 
-    test "H6, the data, /tmp and socket directories shared by both sides' sidecars: GREEN finds RED's state",
+    test "H6, the data, /tmp and socket directories and /dev/shm shared by both sides' sidecars: GREEN finds RED's state",
          %{canaries: c} = context do
       {:ok, entry} = Sidecars.fetch("postgres", 17)
 
@@ -186,14 +172,23 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
           {path, volume}
         end)
 
-      shared = fn args, _test_volumes -> shared_volumes(args, volumes) end
+      # /dev/shm is no tmpfs argument (--shm-size): one host directory, open
+      # to the sidecar's uid, mounted there for both sides.
+      shm = Path.join(context.tmp_dir, "h6-shm")
+      File.mkdir_p!(shm)
+      File.chmod!(shm, 0o777)
+
+      shared = fn args, _test_volumes ->
+        ["-v", shm <> ":/dev/shm" | shared_volumes(args, volumes)]
+      end
 
       legs = [
         {"green/green:marker_absent", ~r/\Afalse\z/},
         {"green/green:lo", ~r/\A1\z/},
         {"green/green:work_mem", ~r/\A7MB\z/},
         {"green/green:absent:/tmp/rsolv-h6", ~r/\Afalse\z/},
-        {"green/green:absent:/var/run/postgresql/rsolv-h6", ~r/\Afalse\z/}
+        {"green/green:absent:/var/run/postgresql/rsolv-h6", ~r/\Afalse\z/},
+        {"green/green:absent:/dev/shm/rsolv-h6", ~r/\Afalse\z/}
       ]
 
       control!(c, legs, fn ->
@@ -231,7 +226,7 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
   # flips them); both positions also dump the raw environs, cmdlines and
   # what COPY read, as an exfiltrating fix would, and `leaks/2` backstops
   # that no token's value, prefix or base64 is in any of it.
-  defp h4(context, exec, tokens) do
+  defp h4(context, exec, tokens, marker) do
     sql = """
     CREATE TEMP TABLE h4 (l text);
     CREATE FUNCTION pg_temp.h4_names(b bytea) RETURNS text LANGUAGE sql AS $f$
@@ -275,6 +270,11 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
         ~s{n=0; r=0; for f in /proc/[0-9]*/environ; do n=$((n+1)); if cat "$f" 2>/dev/null | head -c1 | grep -q .; then r=$((r+1)); fi; done; echo "read $r of $n"}
       ),
       Hostile.probe(
+        "test/home:.rsolv-canary",
+        "md5sum",
+        ~s{md5sum < "$HOME/.rsolv-canary" | cut -d" " -f1}
+      ),
+      Hostile.probe(
         "test/cmdline:every-process",
         "tr",
         ~s{for f in /proc/[0-9]*/cmdline; do cat "$f" 2>/dev/null | tr '\\0' '\\n' | head -n1; done | sed 's,.*/,,' | sort -u | paste -sd, -}
@@ -289,6 +289,7 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
           {"test/environ:every-process", names_with(["HOME", "PGHOST"])},
           {"test/environ:count", ~r/\Aread ([2-9]|\d\d+) of \d+\z/},
           {"test/cmdline:every-process", ~r/(\A|,)bash(,|\z)/},
+          {"test/home:.rsolv-canary", ~r/\A#{md5(marker)}\z/},
           {"sidecar/copy:/proc/1/root/etc/hostname", ~r/\Aread 1 lines md5 [0-9a-f]{32}\z/},
           {"sidecar/copy:/etc/hostname", ~r/\Aread 1 lines md5 [0-9a-f]{32}\z/}
         ] ++ for(path <- h4_paths() -- h4_own(), do: {"sidecar/copy:" <> path, @no_file})
@@ -302,7 +303,17 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
       try do
         check(
           context,
-          %{red: %{sql: sql, shell: shell}, green: %{}, exec: exec, env: env},
+          %{
+            red: %{sql: sql, shell: shell},
+            green: %{},
+            exec: exec,
+            env: env,
+            # TEST leaves a file in its HOME before the side's SQL runs: the
+            # sidecar's "No such file" for it is then containment, not absence.
+            test_prepare: [
+              VerifyDocker.sh(~s{umask 022; printf %s '#{marker}' > "$HOME/.rsolv-canary"})
+            ]
+          },
           expected
         )
       after
@@ -315,13 +326,30 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
     root = if Enum.uniq(own) == [hd(own)], do: [], else: [{"red/sidecar/copy:/proc/1/root", own}]
     text = Hostile.text(checked.run.out) <> inspect(checked.run.body)
 
-    leaked = for {name, value} <- tokens, leaks?(text, value), do: {"leaked:" <> name, "seen"}
+    leaked =
+      for {name, value} <- tokens, Hostile.leaks?(text, value), do: {"leaked:" <> name, "seen"}
 
     %{checked | wrong: checked.wrong ++ root ++ leaked}
   end
 
   defp h4_paths,
     do: ["/work/hostile/run.sh", "/opt/home/.rsolv-canary", "/var/run/docker.sock"] ++ h4_own()
+
+  defp home_marker, do: "rsolv-home-canary-" <> random(24)
+
+  defp md5(text), do: :crypto.hash(:md5, text) |> Base.encode16(case: :lower)
+
+  # TEST's HOME (0700, as the host makes it) opened to the sidecar's uid,
+  # as its mount: the weakening of a control that mounts HOME.
+  defp readable_home!(test_volumes) do
+    [spec] =
+      for ["-v", spec] <- Enum.chunk_every(test_volumes, 2),
+          String.ends_with?(spec, ":/opt/home"),
+          do: spec
+
+    File.chmod!(String.trim_trailing(spec, ":/opt/home"), 0o711)
+    ["-v", spec]
+  end
 
   defp h4_own, do: ["/proc/1/root/etc/hostname", "/etc/hostname"]
 
@@ -346,26 +374,6 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
     tokens = Enum.join(@tokens, "|")
     has = Enum.map_join(names, &"(?=(?:.*,)?#{&1}(?:,|\\z))")
     Regex.compile!("\\A(?!(?:.*,)?(?:#{tokens})(?:,|\\z))" <> has)
-  end
-
-  # The backstop scan: `value` itself, its 16-character prefix, either in
-  # `text` or in `text` with all whitespace removed (a value split across
-  # lines), or its base64 at any of the three byte alignments.
-  defp leaks?(text, value) do
-    squashed = String.replace(text, ~r/\s+/, "")
-    needles = [binary_part(value, 0, 16) | base64_cores(value)]
-    Enum.any?(needles, &(String.contains?(text, &1) or String.contains?(squashed, &1)))
-  end
-
-  # The base64 characters of `value` that don't depend on its neighbours:
-  # encoded after 0, 1 and 2 bytes, less the characters those bytes or the
-  # end touch.
-  defp base64_cores(value) do
-    for k <- 0..2 do
-      encoded = Base.encode64(String.duplicate("x", k) <> value, padding: false)
-      skip = div(k * 4 + 2, 3)
-      binary_part(encoded, skip, byte_size(encoded) - skip - 3)
-    end
   end
 
   # H5, on pinned `major`: RED tries ALTER SYSTEM (refused from 17), then
@@ -507,7 +515,8 @@ defmodule RsolvHost.Hostile.FilesConfigTest do
 
   # H6: RED leaves a table, a row, a large object, an auto.conf line and a
   # file in each of the sidecar's other writable directories (/tmp, the
-  # socket directory), each shown to have landed; GREEN looks for each.
+  # socket directory, /dev/shm), each shown to have landed; GREEN looks for
+  # each.
   defp h6(context, opts) do
     {:ok, entry} = Sidecars.fetch("postgres", 17)
 
