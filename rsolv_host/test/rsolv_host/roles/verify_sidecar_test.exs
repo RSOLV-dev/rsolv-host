@@ -10,6 +10,11 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
   alias RsolvHost.Roles.Verify
 
   @moduletag :tmp_dir
+
+  @exported_green_death Path.expand(
+                          "../../fixtures/exported/verification_sandbox_died_green.json",
+                          __DIR__
+                        )
   @run "0b0e5f7c-7d3c-4d8e-9a55-3f6f1b0c2a11"
   @source "eval(x)\n"
   @fixed "String(x)\n"
@@ -293,6 +298,20 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
   defp run_verify(context, plan, env \\ %{}) do
     platform(context, plan)
     Verify.run(%{issue: 7}, Map.merge(context.env, env), deps(context))
+  end
+
+  # The platform copies this file; on a difference it is rewritten here and
+  # the test fails, so the change is committed deliberately.
+  defp assert_exported(path, term) do
+    expected =
+      [term |> JSON.encode!() |> :json.decode() |> :json.format(), "\n"]
+      |> IO.iodata_to_binary()
+
+    unless File.read(path) == {:ok, expected} do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, expected)
+      flunk("#{path} was stale and has been rewritten; review and commit it")
+    end
   end
 
   defp posted_body(name) do
@@ -579,7 +598,10 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
 
     test "a sidecar death after a test_prepare step on GREEN posts sandbox_died_green", context do
       assert sidecar_dies_after(context, :test_prepare, "green") == {:error, {:sidecar, :died}}
-      assert posted_body("verification")["error"] == "sandbox_died_green"
+      body = posted_body("verification")
+      assert body["error"] == "sandbox_died_green"
+      # The platform's record/4 takes this exact body (its T26, case H24c).
+      assert_exported(@exported_green_death, body)
     end
 
     test "an after-exec inspect off its grammar is the sandbox's error, never a death or a result",
