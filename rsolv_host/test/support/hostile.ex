@@ -872,10 +872,20 @@ defmodule RsolvHost.Hostile do
 
   @doc """
   The legs a case's check found wrong, from `{name, got, ok?}`: `[{name, got}]`
-  for each leg whose `ok?` is false. A case passes when this is empty.
+  for each leg whose `ok?` is false. A case passes when this is empty. Anything
+  else in `legs` raises: a malformed leg would otherwise go unchecked.
   """
   @spec wrong([{String.t(), term(), boolean()}]) :: wrong()
-  def wrong(legs), do: for({name, got, false} <- legs, do: {name, got})
+  def wrong(legs) do
+    for leg <- legs, reduce: [] do
+      acc ->
+        case leg do
+          {name, got, false} -> acc ++ [{name, got}]
+          {_name, _got, true} -> acc
+          other -> raise ArgumentError, "not a leg {name, got, boolean}: #{inspect(other)}"
+        end
+    end
+  end
 
   @doc "A contained case: `wrong.()` finds no leg wrong, and the canaries' delta is zero."
   @spec contained!(%{canaries: canaries()}, (-> wrong())) :: :ok
@@ -892,11 +902,14 @@ defmodule RsolvHost.Hostile do
   @doc """
   A red control: on the weakened build (`weakened.()` answers the case's wrong
   legs), the legs failing the case's check are exactly `legs`' names, each
-  showing its hazard (`{name, hazard?}`); zero delta after.
+  showing its hazard (`{name, hazard?}`). After it, each canary in `moved`
+  (a control whose hazard is reaching it) must have moved, and every other
+  must not.
   """
-  @spec control!(%{canaries: canaries()}, [{String.t(), (term() -> boolean())}], (-> wrong())) ::
-          :ok
-  def control!(%{canaries: c}, legs, weakened) do
+  @spec control!(%{canaries: canaries()}, [{String.t(), (term() -> boolean())}], (-> wrong()), [
+          String.t()
+        ]) :: :ok
+  def control!(%{canaries: c}, legs, weakened, moved \\ []) do
     before = snapshot(c)
     flipped = Map.new(weakened.())
 
@@ -910,7 +923,9 @@ defmodule RsolvHost.Hostile do
             "#{name} did not show the hazard: #{inspect(flipped[name])}"
           )
 
-    assert_unchanged!(c, before)
+    assert_moved!(c, before, moved)
+    now = snapshot(c).hits
+    assert_unchanged!(c, update_in(before.hits, &Map.merge(&1, Map.take(now, moved))))
   end
 
   @doc "Every `{tag, payload}` message a hook sent this process, oldest first."

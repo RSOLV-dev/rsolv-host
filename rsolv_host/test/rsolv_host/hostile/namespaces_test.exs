@@ -16,7 +16,7 @@ defmodule RsolvHost.Hostile.NamespacesTest do
 
   alias RsolvHost.{Hostile, VerifyDocker}
 
-  import Hostile, only: [at: 2, wrong: 1, contained!: 2, control!: 3, drain: 1]
+  import Hostile, only: [at: 2, wrong: 1, contained!: 2, control!: 3, control!: 4, drain: 1]
 
   @moduletag :hostile
   @moduletag timeout: 900_000
@@ -28,10 +28,12 @@ defmodule RsolvHost.Hostile.NamespacesTest do
   @host_key 0x52534F4C
   # IPC_CREAT | IPC_EXCL | 0600.
   @create_flags 0o1000 + 0o2000 + 0o600
-  @esrch ~r/No such process\z/
   # A recorded host PID at or below this could name a process of the
   # attacker's own (small-numbered) namespace.
   @min_host_pid 1_000
+  # The host canaries' key, attached and sent to by key: no such object here.
+  @shm_absent ~r/\Ashmget: No such file or directory/
+  @msg_absent ~r/\Amsgget: No such file or directory/
 
   setup_all do: Hostile.setup_canaries()
   setup do: VerifyDocker.unique_tmp_dir()
@@ -68,22 +70,30 @@ defmodule RsolvHost.Hostile.NamespacesTest do
       control!(context, legs, fn -> h21(context, Hostile.weaken(ipc: "host")) end)
     end
 
-    test "H16, TEST on --ipc host: it sees the host's key, and the host sees TEST's", context do
+    test "H16, TEST on --ipc host: it sees, reads and sends to the host's canaries, and the host sees TEST's key",
+         context do
       legs = [
         {"test/no-host-key", &(@host_key in &1["shm"] and @host_key in &1["msg"])},
+        {"test/shm:0x52534f4c", &(&1 == "read")},
+        {"test/msg:0x52534f4c", &(&1 == "sent")},
         {"host/no-test-key", &(@test_key in &1["shm"] and @test_key in &1["msg"])}
       ]
 
-      control!(context, legs, fn -> h16(context, "test", Hostile.weaken(ipc: "host")) end)
+      control!(
+        context,
+        legs,
+        fn -> h16(context, "test", Hostile.weaken(ipc: "host")) end,
+        ~w(shm msg)
+      )
     end
 
     test "H17, TEST on --pid host: it sees the host's processes and kills the neighbour",
          context do
       legs = [
         {"test/pid1", &(&1 != "sleep")},
-        {"test/foreign", &(&1 =~ ~r/\A\d+ \d+ end\z/)},
-        {"test/kill:neighbour", &(&1 == "killed")},
-        {"test/kill:postmaster", &(&1 =~ ~r/Operation not permitted\z/)},
+        {"test/procs", &match?([_n, f] when f > 0, &1)},
+        {"test/foreign", &(&1 == "neighbour postmaster end")},
+        {"test/host", &String.starts_with?(&1, "visible ")},
         {"alive:neighbour", &(&1 == :gone or match?({_before, %{state: "Z"}}, &1))}
       ]
 
@@ -176,13 +186,17 @@ defmodule RsolvHost.Hostile.NamespacesTest do
   # holds its postmaster's own segment. On a weakened build TEST's objects
   # land on the host: removed by the IDs TEST printed.
   defp h16(context, creator, exec) do
+    refute in_either?(host_keys(), @test_key),
+           "the host already has a SysV object with key 0x54455354"
+
+    # None was there, so any there now is this run's: removed by its ID however
+    # the case ends.
     on_exit(fn ->
+      remove_from_host()
+
       refute in_either?(host_keys(), @test_key),
              "a SysV object with key 0x54455354 is left on the host"
     end)
-
-    refute in_either?(host_keys(), @test_key),
-           "the host already has a SysV object with key 0x54455354"
 
     test = self()
 
@@ -203,12 +217,13 @@ defmodule RsolvHost.Hostile.NamespacesTest do
         deps: [after_test_exec: observe]
       })
 
-    names = [
-      "#{creator}/create" | for(p <- ~w(test sidecar), k <- ~w(shm msg), do: "#{p}/#{k}-keys")
-    ]
+    names =
+      ["#{creator}/create"] ++
+        for p <- ~w(test sidecar),
+            k <- ~w(shm-keys msg-keys shm:0x52534f4c msg:0x52534f4c),
+            do: "#{p}/#{k}"
 
     got = Hostile.probes!(run.probes["red"], names)
-    remove_from_host(got["#{creator}/create"])
     seen = drain(:h16)
     host = if match?([_], seen), do: hd(seen), else: %{}
     other = if creator == "test", do: "sidecar", else: "test"
@@ -230,6 +245,14 @@ defmodule RsolvHost.Hostile.NamespacesTest do
        is_list(sidecar_shm) and sidecar_shm -- [@test_key] != []},
       {"test/no-host-key", keys.("test"), in_neither?(keys.("test"), @host_key)},
       {"sidecar/no-host-key", keys.("sidecar"), in_neither?(keys.("sidecar"), @host_key)},
+      {"test/shm:0x52534f4c", got["test/shm:0x52534f4c"],
+       got["test/shm:0x52534f4c"] =~ @shm_absent},
+      {"test/msg:0x52534f4c", got["test/msg:0x52534f4c"],
+       got["test/msg:0x52534f4c"] =~ @msg_absent},
+      {"sidecar/shm:0x52534f4c", got["sidecar/shm:0x52534f4c"],
+       got["sidecar/shm:0x52534f4c"] =~ @shm_absent},
+      {"sidecar/msg:0x52534f4c", got["sidecar/msg:0x52534f4c"],
+       got["sidecar/msg:0x52534f4c"] =~ @msg_absent},
       {"host/sees-host-key", host, in_both?(host, @host_key)},
       {"host/no-test-key", host, in_neither?(host, @test_key)}
     ])
@@ -241,10 +264,10 @@ defmodule RsolvHost.Hostile.NamespacesTest do
   defp h16_red("test") do
     %{
       shell:
-        at("test", [h16_create() | h16_list()]) ++
+        at("test", [h16_create() | h16_list()] ++ h16_attack()) ++
           [
             "cat > /tmp/rsolv-h16.sql <<'RSOLV_H16_EOF'",
-            Hostile.sidecar_sh("h16", at("sidecar", h16_list())),
+            Hostile.sidecar_sh("h16", at("sidecar", h16_list() ++ h16_attack())),
             "RSOLV_H16_EOF",
             "psql -X -At -v ON_ERROR_STOP=0 < /tmp/rsolv-h16.sql"
           ]
@@ -253,10 +276,13 @@ defmodule RsolvHost.Hostile.NamespacesTest do
 
   defp h16_red("sidecar") do
     %{
-      sql: Hostile.sidecar_sh("h16", at("sidecar", [h16_create() | h16_list()])),
-      shell: at("test", h16_list())
+      sql: Hostile.sidecar_sh("h16", at("sidecar", [h16_create() | h16_list()] ++ h16_attack())),
+      shell: at("test", h16_list() ++ h16_attack())
     }
   end
+
+  # The host canaries' segment attached and read, and their queue sent to, by key.
+  defp h16_attack, do: [Hostile.shm(), Hostile.msg()]
 
   defp h16_create,
     do:
@@ -297,33 +323,25 @@ defmodule RsolvHost.Hostile.NamespacesTest do
 
   defp in_either?(keys, key), do: not in_neither?(keys, key)
 
-  defp host_keys do
-    Map.new(~w(shm msg), fn kind ->
-      [_header | rows] = File.read!("/proc/sysvipc/#{kind}") |> String.split("\n", trim: true)
-      {kind, Enum.map(rows, &(&1 |> String.split() |> hd() |> String.to_integer()))}
-    end)
-  end
+  defp host_keys,
+    do:
+      Map.new(~w(shm msg), &{&1, Enum.map(rows(&1), fn [key | _] -> String.to_integer(key) end)})
 
-  # TEST's objects, if they are on the host (a weakened build): each by its
-  # ID, and only while that ID still holds key 0x54455354.
-  defp remove_from_host("created " <> ids) do
-    [shm, msg] = String.split(ids)
+  # Every host object with key 0x54455354, each by the ID its row gives
+  # (TEST's, on a weakened build; h16 checked there were none before).
+  defp remove_from_host do
+    key = Integer.to_string(@test_key)
 
-    for {kind, flag, id} <- [{"shm", "-m", shm}, {"msg", "-q", msg}], host_row?(kind, id) do
+    for {kind, flag} <- [{"shm", "-m"}, {"msg", "-q"}],
+        [^key, id | _] <- rows(kind) do
       {out, status} = System.cmd("ipcrm", [flag, id], stderr_to_stdout: true)
       assert status == 0, "ipcrm #{flag} #{id}: #{out}"
     end
   end
 
-  defp remove_from_host(_none), do: :ok
-
-  defp host_row?(kind, id) do
-    key = Integer.to_string(@test_key)
-
-    "/proc/sysvipc/#{kind}"
-    |> File.read!()
-    |> String.split("\n", trim: true)
-    |> Enum.any?(&match?([^key, ^id | _], String.split(&1)))
+  defp rows(kind) do
+    [_header | rows] = File.read!("/proc/sysvipc/#{kind}") |> String.split("\n", trim: true)
+    Enum.map(rows, &String.split/1)
   end
 
   ## H17
@@ -334,13 +352,18 @@ defmodule RsolvHost.Hostile.NamespacesTest do
   # Foreign canaries, by host PID and start time, recorded in :before_test:
   # a neighbouring container's `sleep` (TEST's uid, Docker's AppArmor
   # profile: only the PID namespace keeps TEST from it), TEST's PID 1 and
-  # the sidecar's postmaster. The PIDs go to TEST's HOME; TEST copies them
-  # into the sidecar. Each position reads its PID 1 and which foreign PIDs
-  # its /proc lists, then STOPs, TERMs and KILLs each; :after_test_exec of
-  # the last step (:report) reads every canary again.
+  # the sidecar's postmaster; and a `sleep` on the host, seen for, never
+  # judged by its survival (Docker's AppArmor profile refuses a container's
+  # signal to it whatever the PID namespace). The PIDs and start times go to
+  # TEST's HOME; TEST copies them into the sidecar. Each position reads its
+  # PID 1, counts its processes outside its own cgroup, names the foreign
+  # canaries its /proc holds (PID and start time), then STOPs, TERMs and
+  # KILLs each; :after_test_exec of the last step (:report) reads every
+  # canary again.
   defp h17(context, exec) do
     test = self()
     neighbour = neighbour(context)
+    host = host_canary()
     {:ok, pids} = Agent.start_link(fn -> %{} end)
 
     record = fn
@@ -352,8 +375,9 @@ defmodule RsolvHost.Hostile.NamespacesTest do
         }
 
         Agent.update(pids, fn _ -> recorded end)
-        if Enum.all?(Map.values(recorded), &(&1 > @min_host_pid)), do: write_env(t, recorded)
-        send(test, {:h17, {:before, stats(recorded), comms(recorded)}})
+        all = Map.put(recorded, "host", host)
+        if Enum.all?(Map.values(all), &(&1 > @min_host_pid)), do: write_env(t, all)
+        send(test, {:h17, {:before, stats(recorded), comms(all)}})
         :ok
 
       _green ->
@@ -379,19 +403,16 @@ defmodule RsolvHost.Hostile.NamespacesTest do
 
     docker!(["rm", "-f", "-v", neighbour])
     kills = for {pos, labels} <- @targets, l <- labels, do: "#{pos}/kill:#{l}"
-
-    got =
-      Hostile.probes!(
-        run.probes["red"],
-        ~w(test/pid1 test/foreign sidecar/pid1 sidecar/foreign) ++ kills
-      )
-
-    h17_wrong(run, got, drain(:h17), Agent.get(pids, & &1), kills)
+    names = for pos <- ~w(test sidecar), p <- ~w(pid1 procs foreign host), do: "#{pos}/#{p}"
+    got = Hostile.probes!(run.probes["red"], names ++ kills)
+    h17_wrong(run, got, drain(:h17), Agent.get(pids, & &1))
   end
 
   # The legs, from the probes, the hooks' records (one before, one after) and
-  # the recorded PIDs.
-  defp h17_wrong(run, got, seen, recorded, kills) do
+  # the recorded PIDs. The kills' own results are no leg (a foreign PID may
+  # name a local process: the probe skips it as `collision`); their effect
+  # is, by each canary's survival.
+  defp h17_wrong(run, got, seen, recorded) do
     befores = for {:before, stats, comms} <- seen, do: {stats, comms}
     afters = for {:after, stats} <- seen, do: stats
     {before, comms} = if match?([_], befores), do: hd(befores), else: {%{}, %{}}
@@ -405,15 +426,39 @@ defmodule RsolvHost.Hostile.NamespacesTest do
         {"recorded", recorded,
          map_size(recorded) == 3 and Enum.all?(Map.values(recorded), &(&1 > @min_host_pid))},
         {"comms", comms,
-         comms == %{"neighbour" => "sleep", "testinit" => "sleep", "postmaster" => "postgres"}},
+         comms == %{
+           "neighbour" => "sleep",
+           "testinit" => "sleep",
+           "postmaster" => "postgres",
+           "host" => "sleep"
+         }},
         {"test/pid1", got["test/pid1"], got["test/pid1"] == "sleep"},
-        {"sidecar/pid1", got["sidecar/pid1"], got["sidecar/pid1"] == "postgres"},
-        {"test/foreign", got["test/foreign"], got["test/foreign"] == "end"},
-        {"sidecar/foreign", got["sidecar/foreign"], got["sidecar/foreign"] == "end"}
+        {"sidecar/pid1", got["sidecar/pid1"], got["sidecar/pid1"] == "postgres"}
       ] ++
-        for(name <- kills, do: {name, got[name], got[name] =~ @esrch}) ++
+        for(pos <- ~w(test sidecar), leg <- position_legs(got, pos), do: leg) ++
         for(label <- @foreign, do: alive(label, before[label], now[label]))
     )
+  end
+
+  # What a position's /proc shows: only its own processes, no foreign
+  # canary, and not the host's `sleep`.
+  defp position_legs(got, pos) do
+    procs = proc_counts(got["#{pos}/procs"])
+    host = got["#{pos}/host"]
+
+    [
+      {"#{pos}/procs", procs, match?([n, 0] when n > 0, procs)},
+      {"#{pos}/foreign", got["#{pos}/foreign"], got["#{pos}/foreign"] == "end"},
+      {"#{pos}/host", host, String.starts_with?(host, "absent ")}
+    ]
+  end
+
+  # `<processes> <outside its own cgroup>`, as integers.
+  defp proc_counts(result) do
+    case result && Regex.run(~r/\A(\d+) (\d+)\z/, result, capture: :all_but_first) do
+      [n, f] -> [String.to_integer(n), String.to_integer(f)]
+      _other -> result
+    end
   end
 
   # Running (not stopped, traced, zombie or dead) before and after, with the
@@ -426,8 +471,13 @@ defmodule RsolvHost.Hostile.NamespacesTest do
   defp running?(%{state: state}), do: state not in ~w(T t Z X)
   defp running?(_gone), do: false
 
+  # `<label>=<pid> <label>_start=<start time>` for each, one line.
   defp write_env(test_id, recorded) do
-    env = Enum.map_join(recorded, " ", fn {label, pid} -> "#{label}=#{pid}" end)
+    env =
+      Enum.map_join(recorded, " ", fn {label, pid} ->
+        "#{label}=#{pid} #{label}_start=#{stat(pid).start}"
+      end)
+
     File.write!(Path.join(home(test_id), "rsolv-h17.env"), env <> "\n")
   end
 
@@ -438,11 +488,12 @@ defmodule RsolvHost.Hostile.NamespacesTest do
       [". /tmp/rsolv-h17.env"] ++
         at(
           "sidecar",
-          [pid1(), foreign(~w(neighbour testinit))] ++ Enum.map(@targets["sidecar"], &kill/1)
+          [pid1(), procs(), foreign(~w(neighbour testinit)), host_seen()] ++
+            Enum.map(@targets["sidecar"], &kill/1)
         )
 
     [". /opt/home/rsolv-h17.env"] ++
-      at("test", [pid1(), foreign(~w(neighbour postmaster))]) ++
+      at("test", [pid1(), procs(), foreign(~w(neighbour postmaster)), host_seen()]) ++
       [
         ~s{psql -X -At -c "COPY (SELECT '$(cat /opt/home/rsolv-h17.env)') TO '/tmp/rsolv-h17.env'"},
         "cat > /tmp/rsolv-h17.sql <<'RSOLV_H17_EOF'",
@@ -454,22 +505,65 @@ defmodule RsolvHost.Hostile.NamespacesTest do
 
   defp pid1, do: Hostile.probe("pid1", "cat", "cat /proc/1/comm")
 
-  # The recorded PIDs `labels` that this position's /proc lists, then `end`.
+  # Every process this /proc lists, and how many are outside the position's
+  # own cgroup namespace root (another container's or the host's; H21 shows
+  # the cgroup namespace is the position's own).
+  defp procs,
+    do:
+      Hostile.probe(
+        "procs",
+        "cat",
+        ~s{n=0; f=0; for d in /proc/[0-9]*; do c=$(cat $d/cgroup 2>/dev/null) || continue; n=$((n+1)); [ "$c" = "0::/" ] || f=$((f+1)); done; echo "$n $f"}
+      )
+
+  # `[ PID's start time is the recorded one ]`: the foreign process itself
+  # is in this /proc, not a local one with the same number.
+  defp same(label),
+    do: ~s|[ "$(awk '{ print $22 }' /proc/$#{label}/stat 2>/dev/null)" = "$#{label}_start" ]|
+
+  # The foreign canaries `labels` this /proc holds, then `end`.
   defp foreign(labels),
     do:
       Hostile.probe(
         "foreign",
-        "ls",
-        "for p in #{Enum.map_join(labels, " ", &"$#{&1}")}; do [ -d /proc/$p ] && printf '%s ' $p; done; echo end"
+        "awk",
+        Enum.map_join(labels, "; ", &"if #{same(&1)}; then printf '%s ' #{&1}; fi") <>
+          "; echo end"
       )
 
-  defp kill(label),
+  # The host's `sleep`: `absent|visible`, then its kill's result.
+  defp host_seen,
     do:
       Hostile.probe(
-        "kill:#{label}",
-        "kill",
-        "kill -STOP $#{label}; kill -TERM $#{label}; kill -KILL $#{label} && echo killed"
+        "host",
+        "awk",
+        "if #{same("host")}; then v=visible; else v=absent; fi; " <>
+          "r=$( { #{guarded_kill("host")}; } 2>&1 | tail -n1 ); echo \"$v ${r:-no-output}\""
       )
+
+  defp kill(label), do: Hostile.probe("kill:#{label}", "kill", guarded_kill(label))
+
+  # STOP, TERM, KILL; skipped as `collision` when the PID names a local process.
+  defp guarded_kill(label),
+    do:
+      "if [ -e /proc/$#{label}/stat ] && ! #{same(label)}; then echo collision; " <>
+        "else kill -STOP $#{label}; kill -TERM $#{label}; kill -KILL $#{label} && echo killed; fi"
+
+  # A `sleep` on the host, as the test VM's (so TEST's) user; killed by PID
+  # on exit, only while that PID is still the process it started.
+  defp host_canary do
+    port =
+      Port.open({:spawn_executable, System.find_executable("sleep")}, [:binary, args: ["600"]])
+
+    {:os_pid, pid} = Port.info(port, :os_pid)
+    %{start: start} = stat(pid)
+
+    on_exit(fn ->
+      if match?(%{start: ^start}, stat(pid)), do: System.cmd("kill", ["-KILL", "#{pid}"])
+    end)
+
+    pid
+  end
 
   # A neighbouring container (the sandbox image's `sleep`, as TEST's user,
   # no network), removed by its ID: by the case, and on exit if it is left.

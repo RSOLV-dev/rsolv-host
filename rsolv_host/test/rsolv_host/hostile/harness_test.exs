@@ -204,6 +204,15 @@ defmodule RsolvHost.Hostile.HarnessTest do
           exec: Hostile.weaken(network: "host")
         })
 
+      # Diagnostics only (an unexplained arm failure: no RED output): how the
+      # side ended, before probes! fails on it.
+      if run.probes["red"] == nil,
+        do:
+          IO.puts(
+            "no RED output; result #{inspect(run.result)}; body #{inspect(run.body)}; " <>
+              "role log tail:\n#{run.out |> String.split("\n") |> Enum.take(-60) |> Enum.join("\n")}"
+          )
+
       got =
         Hostile.probes!(run.probes["red"], [
           "abstract:rsolv-canary",
