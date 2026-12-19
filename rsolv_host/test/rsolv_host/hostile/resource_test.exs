@@ -46,6 +46,8 @@ defmodule RsolvHost.Hostile.ResourceTest do
   # crashed backend and, with restart_after_crash=off, shuts down (exit 1).
   @spin "( timeout 30 bash -c 'while :; do :; done'; true ) < /dev/null > /dev/null 2>&1 &"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
+  # A plan whose test output is its report: no report exec, so no second check.
+  @no_report_argv %{"format" => "exunit_trace", "argv" => nil}
 
   setup_all do: Hostile.setup_canaries()
   setup do: VerifyDocker.unique_tmp_dir()
@@ -79,6 +81,18 @@ defmodule RsolvHost.Hostile.ResourceTest do
       contained!(context, fn -> h24a(context, []) end)
     end
 
+    test "H24a, no report argv (exunit_trace): the test exec's check is the only one, and still sandbox_died_red",
+         context do
+      roomy!()
+      contained!(context, fn -> h24a(context, [], report: @no_report_argv) end)
+    end
+
+    test "H24a, no report argv and Docker's OOMKilled read late once: the cgroup's oom_kill still makes it sandbox_died_red",
+         context do
+      roomy!()
+      contained!(context, fn -> h24a(context, [late_oom_flag()], report: @no_report_argv) end)
+    end
+
     test "H24b: the sidecar SIGKILLed after the first of two test_prepare steps on RED: sandbox_died_red",
          context do
       contained!(context, fn -> h24(context, "red", []) end)
@@ -91,7 +105,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
   end
 
   describe "red controls: each N case fails on a build blind to the death it targets" do
-    test "H24a, the host's TEST inspect blinded (never OOM-killed): the killed child's failing test is posted as RED",
+    test "H24a, the host's TEST inspect and cgroup oom_kill blinded (never OOM-killed): the killed child's failing test is posted as RED",
          context do
       roomy!()
 
@@ -106,7 +120,8 @@ defmodule RsolvHost.Hostile.ResourceTest do
         {"result", &(&1 != {:error, {:test, :oom_killed}})}
       ]
 
-      control!(context, legs, fn -> h24a(context, [blind]) end)
+      # Both of the host's reads blinded: Docker's flag and the cgroup's count.
+      control!(context, legs, fn -> h24a(context, [blind], cgroup_read: &no_oom_kills/1) end)
     end
 
     test "H24b, the sidecar inspect blinded (\"false 137 0\" read as alive, T8's mutation): RED is posted",
@@ -449,21 +464,26 @@ defmodule RsolvHost.Hostile.ResourceTest do
 
   # H24a: TEST's shell runs node, which fills four 1 GiB buffers (past
   # 3584m): the memcg kills node while TEST's PID 1 lives; the test fails.
-  defp h24a(context, exec) do
+  defp h24a(context, exec, opts \\ []) do
     shell = [
       ~s/node -e 'const bs = []; for (let i = 1; i <= 4; i++) { const b = Buffer.allocUnsafe(1024 ** 3); b.fill(i); bs.push(b); console.log("PROBE test:filled " + i); }'; echo "PROBE test:node-exit $?"/
     ]
 
     before = kernel_log()
 
-    run =
-      Hostile.run_v3(context, %{
-        red: %{shell: shell, junit: :fail},
-        green: %{},
-        answers: @verify_error,
-        exec: exec,
-        deps: [after_test_exec: observer(:h24a)]
-      })
+    spec =
+      Map.merge(
+        %{
+          red: %{shell: shell, junit: :fail},
+          green: %{},
+          answers: @verify_error,
+          exec: exec,
+          deps: [after_test_exec: observer(:h24a)] ++ Keyword.take(opts, [:cgroup_read])
+        },
+        Map.new(Keyword.take(opts, [:report]))
+      )
+
+    run = Hostile.run_v3(context, spec)
 
     kernel = since(before)
     test_step = red_step(drain(:h24a), :test) || %{}
@@ -545,6 +565,26 @@ defmodule RsolvHost.Hostile.ResourceTest do
          Map.drop(body, @bound) == Map.drop(fixture, @bound)},
       {"bound", Map.take(body, @bound), Enum.all?(@bound, &is_binary(body[&1]))}
     ]
+  end
+
+  # The host's cgroup reads (`:cgroup_read`), with memory.events' oom_kill
+  # count read as 0 (H24a's control).
+  defp no_oom_kills(path) do
+    with {:ok, text} <- File.read(path) do
+      if String.ends_with?(path, "/memory.events"),
+        do: {:ok, Regex.replace(~r/^oom_kill \d+$/m, text, "oom_kill 0")},
+        else: {:ok, text}
+    end
+  end
+
+  # The host's first TEST inspect answers "not OOM-killed" (Docker's event
+  # not yet landed); later ones are real.
+  defp late_oom_flag do
+    {:ok, reads} = Agent.start_link(fn -> 0 end)
+
+    {fn {"docker", ["inspect", "-f", @host_test_state, _id], _} ->
+       Agent.get_and_update(reads, &{&1 == 0, &1 + 1})
+     end, {:ok, %{status: 0, output: "true false 0\n"}}}
   end
 
   ## Observation

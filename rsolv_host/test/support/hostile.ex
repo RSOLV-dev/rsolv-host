@@ -750,7 +750,8 @@ defmodule RsolvHost.Hostile do
   bash lines run in TEST, and the JUnit report is written after both, one
   passing case (`:pass`, the default) or one failing (`:fail`). Also
   `services` (default: one Postgres 17 on 5432, alias `postgres`), `deps`
-  (the role's, T10b's hooks), `test_prepare` (plan argvs), `exec`
+  (the role's, T10b's hooks), `test_prepare` (plan argvs), `report` (the
+  plan's, default the JUnit file by `cat`), `exec`
   (FakeExec rules before the real exec, e.g. `weaken/1`) and `answers`
   (`VerifyDocker.verify/4`'s platform answers). Answers
   `%{result:, body:, out:, probes: %{"red" => …, "green" => …}}`.
@@ -802,10 +803,11 @@ defmodule RsolvHost.Hostile do
         "services" => Map.get(spec, :services, [postgres(17)]),
         "test_prepare" => Map.get(spec, :test_prepare, []),
         "test" => VerifyDocker.sh("bash hostile/run.sh"),
-        "report" => %{
-          "format" => "junit_xml",
-          "argv" => ["cat", "--", "/tmp/rsolv-report/junit.xml"]
-        }
+        "report" =>
+          Map.get(spec, :report, %{
+            "format" => "junit_xml",
+            "argv" => ["cat", "--", "/tmp/rsolv-report/junit.xml"]
+          })
       })
 
     {context, change, plan}
