@@ -109,6 +109,8 @@ defmodule RsolvHost.Roles.Verify do
   @bootstrap_max_bytes 1024 * 1024
   @prepare_timeout_ms 300_000
   @report_timeout_ms 60_000
+  # How long a failing side waits for a sidecar to finish dying (`settled/4`).
+  @settle_ms 2_000
   # ponytail: a step whose output passes its cap is killed (8 MiB of install
   # log, 16 MiB of test output). Raise with evidence.
   @step_max_bytes 8 * 1024 * 1024
@@ -959,7 +961,29 @@ defmodule RsolvHost.Roles.Verify do
       {:error, reason} ->
         {:verify_error, "sandbox", {:sandbox, reason}}
     end
+    |> settled(ctx, sbx, deadline)
   end
+
+  # A failing side's result stands only once its sidecars are seen to outlive
+  # it. A test can start its sidecar's death and fail before the death lands:
+  # `pg_ctl stop -m immediate` kills the test's backend at once, while the
+  # postmaster (PID 1) is still exiting, and Docker reports the stop later
+  # still (H8a: ~33 ms after the host's check on CI). So `docker wait`, bounded
+  # by `@settle_ms`, returns as soon as a dying sidecar stops; then the check
+  # runs once more. A passing side doesn't wait: a death can't make it pass.
+  defp settled({:ok, %{"exit_code" => 0, "timed_out" => false}} = passed, _ctx, _sbx, _deadline),
+    do: passed
+
+  defp settled({:ok, _failed} = result, %{test_side: side}, sbx, deadline) do
+    ids = Sandbox.sidecar_ids(sbx)
+    Sidecar.await_exit(sbx.exec, ids, min(now() + @settle_ms, deadline))
+
+    %{exec: sbx.exec, test_id: sbx.ids.sandbox, sidecar_ids: ids}
+    |> Sidecar.after_exec()
+    |> acted_on(result, side)
+  end
+
+  defp settled(result, _ctx, _sbx, _deadline), do: result
 
   defp side_result(status, timed_out, report),
     do: %{"exit_code" => status, "timed_out" => timed_out, "report" => Base.encode64(report)}
@@ -999,15 +1023,14 @@ defmodule RsolvHost.Roles.Verify do
       })
 
     after_test_exec_hook(ctx, sbx, step, check)
-
-    case check do
-      :ok -> result
-      {:died, why} -> {:verify_error, "sandbox_died_" <> side, why}
-      {:error, reason} -> {:verify_error, "sandbox", reason}
-    end
+    acted_on(check, result, side)
   end
 
   defp checked(result, _ctx, _sbx, _step), do: result
+
+  defp acted_on(:ok, result, _side), do: result
+  defp acted_on({:died, why}, _result, side), do: {:verify_error, "sandbox_died_" <> side, why}
+  defp acted_on({:error, reason}, _result, _side), do: {:verify_error, "sandbox", reason}
 
   defp timed_out({:ok, %{status: status}}, true) when status in @timeout_statuses,
     do: {:timed_out, status}

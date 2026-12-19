@@ -401,6 +401,20 @@ defmodule RsolvHost.Sidecar do
     end
   end
 
+  @doc """
+  Blocks until each sidecar has stopped (`docker wait`) or `deadline` (a
+  monotonic millisecond time) passes, whichever is first; then `after_exec/1`
+  reads what happened. The wait's own answer is never evidence either way.
+  """
+  @spec await_exit(module(), [String.t()], integer()) :: :ok
+  def await_exit(exec, ids, deadline) do
+    for id <- ids,
+        (left = deadline - now()) > 0,
+        do: exec.run("docker", ["wait", id], timeout_ms: left)
+
+    :ok
+  end
+
   defp state(exec, id, format, fields) do
     with {:ok, %{status: 0, output: out}} <-
            exec.run("docker", ["inspect", "-f", format, id], timeout_ms: @call_ms),
