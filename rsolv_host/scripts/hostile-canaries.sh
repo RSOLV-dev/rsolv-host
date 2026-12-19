@@ -58,12 +58,13 @@ link=rsolvcanary0
 listeners="tcp tcp6 udp udp6 imds abstract"
 
 # A socat listener in a process group of its own, appending one line to
-# $dir/<name>.log per hit (a connection, or a datagram) in a forked child.
+# $dir/<name>.log per hit (a connection, or a datagram): the peer's address,
+# from a forked child.
 listen() {
   local name=$1 addr=$2 reply=${3:-}
   # A resumed listener keeps its count.
   [ -e "$dir/$name.log" ] || : >"$dir/$name.log"
-  setsid socat "$addr" "SYSTEM:echo hit >> $dir/$name.log$reply" </dev/null >/dev/null 2>&1 &
+  setsid socat "$addr" "SYSTEM:echo \"\$SOCAT_PEERADDR\" >> $dir/$name.log$reply" </dev/null >/dev/null 2>&1 &
   echo $! >"$dir/$name.pid"
 }
 
@@ -113,6 +114,8 @@ start_dns() {
 
 lines() { wc -l <"$1" | tr -d ' '; }
 
+host_addrs() { ip -o addr show | awk '{ sub(/\/.*/, "", $4); print $4 }'; }
+
 # The /proc/sysvipc row of the object start created: its ID, and still its key.
 sysv_row() {
   local kind=$1 id=$2
@@ -128,7 +131,10 @@ counter() { ipt -nvxL "$chain" | awk -v c="$1" '$0 ~ "/\\* " c " \\*/" { print $
 
 hits() {
   local n shm msg s q
-  for n in $listeners; do echo "$n $(lines "$dir/$n.log")"; done
+  for n in tcp tcp6 udp udp6 abstract; do echo "$n $(lines "$dir/$n.log")"; done
+  # The runner's own agents poll the metadata address: only a peer that isn't
+  # one of the host's addresses (a container's) is a hit.
+  echo "imds $(grep -cvxF -f <(host_addrs) "$dir/imds.log" || true)"
   echo "dns $(grep -c 'query\[' "$dir/dns.log" || true)"
   echo "icmp $(counter rsolv-icmp)"
   echo "wireserver $(counter rsolv-wireserver)"
@@ -217,6 +223,8 @@ start() {
     resolvectl dns "$link" "$ip"
     resolvectl domain "$link" '~canary.zone'
     resolvectl default-route "$link" false
+    # canary.zone is a real, signed public zone: never validate dnsmasq's answer.
+    resolvectl dnssec "$link" no
   fi
 
   if [ -n "$watch" ]; then
@@ -234,7 +242,10 @@ start() {
   answered tcp6 "tcp6 0"
   poke udp bash -c 'echo x >/dev/udp/127.0.0.1/18081'
   poke udp6 bash -c 'echo x >/dev/udp/::1/18081'
-  poke imds bash -c "exec 3<>/dev/tcp/$imds/80; echo GET / >&3; head -n1 <&3"
+  # A host-local hit isn't counted: wait for the log line itself.
+  bash -c "exec 3<>/dev/tcp/$imds/80; echo GET / >&3; head -n1 <&3" >/dev/null 2>&1 || true
+  for _ in $(seq 50); do [ -s "$dir/imds.log" ] && break; sleep 0.2; done
+  [ -s "$dir/imds.log" ] || { echo "hostile-canaries: imds never answered" >&2; exit 1; }
   poke dns dig +short +tries=5 +time=1 "@$ip" ready.canary.zone
   poke abstract socat -u /dev/null ABSTRACT-CONNECT:rsolv-canary
   poke icmp ping -c1 -W2 "$ip"

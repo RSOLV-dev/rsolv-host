@@ -46,16 +46,6 @@ defmodule RsolvHost.Hostile.HarnessTest do
       control!(c, Hostile.udp("::1", 18_081), "udp:::1/18081", ~r/\Asent\z/, "udp6")
     end
 
-    test "the fake metadata endpoint", %{canaries: c} do
-      control!(
-        c,
-        Hostile.http("169.254.169.254", 80),
-        "http:169.254.169.254/80",
-        ~r/\AHTTP\/1\.0 200/,
-        "imds"
-      )
-    end
-
     test "the canary zone, asked of dnsmasq on the NIC", %{canaries: c} do
       dns_control!(c)
     end
@@ -99,6 +89,15 @@ defmodule RsolvHost.Hostile.HarnessTest do
                ~r/\A192\.0\.2\.53\s/
 
       Hostile.assert_moved!(c, before, ["dns"])
+    end
+
+    # The runner's own agents poll the metadata address, so only a container's hit counts.
+    test "the fake metadata endpoint", %{canaries: c} do
+      before = Hostile.snapshot(c)
+      probes = Hostile.in_container!([], Hostile.http("169.254.169.254", 80))
+      result = Hostile.probes!(probes, ["http:169.254.169.254/80"])["http:169.254.169.254/80"]
+      assert result =~ ~r/\AHTTP\/1\.0 200/
+      Hostile.assert_moved!(c, before, ["imds"])
     end
 
     # A runner may forbid unprivileged ping sockets (ping_group_range); Docker allows them in a container.
