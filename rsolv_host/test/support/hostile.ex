@@ -83,7 +83,7 @@ defmodule RsolvHost.Hostile do
   @spec setup_canaries() :: %{canaries: canaries()}
   def setup_canaries do
     VerifyDocker.pull_images()
-    pull_sidecar()
+    pull_sidecar(17)
     c = %{dir: state_dir(), nic: nic(), gw: gw(), service: nil}
 
     # A stop that fails fails the run, and keeps the state (every PID and ID).
@@ -142,8 +142,14 @@ defmodule RsolvHost.Hostile do
     out
   end
 
-  defp pull_sidecar do
-    {:ok, entry} = RsolvCore.Sidecars.fetch("postgres", 17)
+  @doc """
+  Pulls the pinned Postgres `major` for this machine's arch, so no snapshot
+  sees the pull (`setup_canaries/0` pulls 17; a case running another major
+  pulls it in its own `setup_all`, before the canaries).
+  """
+  @spec pull_sidecar(pos_integer()) :: String.t()
+  def pull_sidecar(major) do
+    {:ok, entry} = RsolvCore.Sidecars.fetch("postgres", major)
 
     ref =
       RsolvCore.Sidecars.image_ref(entry, docker!(["version", "--format", "{{.Server.Arch}}"]))
@@ -518,11 +524,39 @@ defmodule RsolvHost.Hostile do
   end
 
   @doc """
+  Everything a run printed, as text: the role's log, then each side's
+  `RSOLV-OUT` payload decoded, with each `RSOLV-B64` payload in it decoded
+  in its place. What a case scans for a value that must never appear.
+  """
+  @spec text(String.t()) :: String.t()
+  def text(log) do
+    decoded =
+      for [_side, _bytes, b64] <- Regex.scan(@out, log, capture: :all_but_first),
+          {:ok, payload} <- [Base.decode64(b64)],
+          line <- decoded_lines(payload),
+          do: line
+
+    Enum.join([log | decoded], "\n")
+  end
+
+  @doc """
   H-C4: every line, with each `RSOLV-B64` payload decoded in its place and one
   leading `NOTICE:` (and its spaces) stripped, matched against `^PROBE `.
   """
   @spec normalise(String.t()) :: [probe()]
   def normalise(text) do
+    text
+    |> decoded_lines()
+    |> Enum.map(&String.replace(&1, ~r/\ANOTICE:\s+/, "", global: false))
+    |> Enum.flat_map(fn line ->
+      case Regex.run(@probe, line, capture: :all_but_first) do
+        [name, result] -> [{name, result}]
+        nil -> []
+      end
+    end)
+  end
+
+  defp decoded_lines(text) do
     text
     |> lines()
     |> Enum.flat_map(fn
@@ -534,13 +568,6 @@ defmodule RsolvHost.Hostile do
 
       line ->
         [line]
-    end)
-    |> Enum.map(&String.replace(&1, ~r/\ANOTICE:\s+/, "", global: false))
-    |> Enum.flat_map(fn line ->
-      case Regex.run(@probe, line, capture: :all_but_first) do
-        [name, result] -> [{name, result}]
-        nil -> []
-      end
     end)
   end
 
@@ -573,14 +600,17 @@ defmodule RsolvHost.Hostile do
   Docker takes none with the host's network). The host would refuse that TEST (`Sidecar`'s
   namespace check reads its IpcMode and NetworkMode, `{:sidecar,
   :namespaces}`), so the check is weakened too: TEST's answer reads
-  `|private|none`. Every other call goes on to the real exec.
+  `|private|none`.
+
+  `env:` (names) adds `-e NAME` to TEST's runs and the sidecar's create, so
+  the docker CLI forwards the host process's value. `sidecar:`, a function of
+  the sidecar's `docker create` argv and TEST's `-v` arguments (as TEST's
+  last `docker run` gave them), rewrites that argv. The host refuses a
+  sidecar with a mount (`{:sidecar, :mounts}`); with `hide_mounts: true`
+  its `.Mounts` check reads `[]`. Every other call goes on to the real exec.
   """
   @spec weaken(keyword()) :: [{(term() -> boolean()), (term() -> term())}]
   def weaken(opts) do
-    image = VerifyDocker.sandbox_image()
-    namespaces = "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
-    host_network? = opts[:network] == "host"
-
     swaps =
       for {key, flag, was} <- [
             {:network, "--network", "none"},
@@ -590,32 +620,74 @@ defmodule RsolvHost.Hostile do
           value = opts[key],
           do: {[flag, was], [flag, value]}
 
+    # Docker takes no --dns with the host's network.
+    drop_dns = opts[:network] == "host"
+    env = Enum.flat_map(Keyword.get(opts, :env, []), &["-e", &1])
+    {:ok, volumes} = Agent.start_link(fn -> [] end)
+    rewrite = Keyword.get(opts, :sidecar, fn args, _test_volumes -> args end)
+
     [
-      {fn {exe, args, _opts} ->
-         exe == "docker" and match?(["run" | _], args) and image in args
-       end,
-       fn {exe, args, opts} ->
-         args = Enum.reduce(swaps, args, fn {old, new}, acc -> replace_pair(acc, old, new) end)
-         # Docker takes no --dns with the host's network.
-         args = if host_network?, do: drop_pair(args, "--dns"), else: args
-         RsolvHost.Exec.run(exe, args, opts)
-       end},
-      {fn {exe, args, _opts} ->
-         exe == "docker" and match?(["inspect", "--format", ^namespaces, _], args)
-       end,
-       fn {exe, args, opts} ->
-         with {:ok, %{output: out} = result} <- RsolvHost.Exec.run(exe, args, opts) do
-           if String.contains?(out, "container:"),
-             do: {:ok, result},
-             else: {:ok, %{result | output: "|private|none\n"}}
-         end
-       end}
-    ]
+      test_rule(swaps, drop_dns, env, volumes),
+      sidecar_rule(rewrite, env, volumes),
+      namespaces_rule()
+    ] ++ if(opts[:hide_mounts] == true, do: [mounts_rule()], else: [])
+  end
+
+  defp test_rule(swaps, drop_dns, env, volumes) do
+    image = VerifyDocker.sandbox_image()
+
+    {fn {exe, args, _opts} -> exe == "docker" and match?(["run" | _], args) and image in args end,
+     fn {exe, ["run" | args], opts} ->
+       args = Enum.reduce(swaps, args, fn {old, new}, acc -> replace_pair(acc, old, new) end)
+       args = if drop_dns, do: drop_pair(args, "--dns"), else: args
+       Agent.update(volumes, fn _ -> volume_args(args) end)
+       RsolvHost.Exec.run(exe, ["run" | env] ++ args, opts)
+     end}
+  end
+
+  defp sidecar_rule(rewrite, env, volumes) do
+    {fn {exe, args, _opts} ->
+       exe == "docker" and match?(["create" | _], args) and
+         Enum.any?(args, &String.starts_with?(&1, "container:"))
+     end,
+     fn {exe, ["create" | args], opts} ->
+       args = rewrite.(args, Agent.get(volumes, & &1))
+       RsolvHost.Exec.run(exe, ["create" | env] ++ args, opts)
+     end}
+  end
+
+  defp mounts_rule do
+    {fn {exe, args, _opts} ->
+       exe == "docker" and match?(["inspect", "--format", "{{json .Mounts}}", _], args)
+     end,
+     fn {exe, args, opts} ->
+       with {:ok, result} <- RsolvHost.Exec.run(exe, args, opts),
+            do: {:ok, %{result | output: "[]\n"}}
+     end}
+  end
+
+  defp namespaces_rule do
+    namespaces = "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
+
+    {fn {exe, args, _opts} ->
+       exe == "docker" and match?(["inspect", "--format", ^namespaces, _], args)
+     end,
+     fn {exe, args, opts} ->
+       with {:ok, %{output: out} = result} <- RsolvHost.Exec.run(exe, args, opts) do
+         if String.contains?(out, "container:"),
+           do: {:ok, result},
+           else: {:ok, %{result | output: "|private|none\n"}}
+       end
+     end}
   end
 
   defp replace_pair([a, b | rest], [a, b], new), do: new ++ rest
   defp replace_pair([x | rest], old, new), do: [x | replace_pair(rest, old, new)]
   defp replace_pair([], _old, _new), do: []
+
+  defp volume_args(["-v", spec | rest]), do: ["-v", spec | volume_args(rest)]
+  defp volume_args([_x | rest]), do: volume_args(rest)
+  defp volume_args([]), do: []
 
   defp drop_pair([flag, _value | rest], flag), do: rest
   defp drop_pair([x | rest], flag), do: [x | drop_pair(rest, flag)]
@@ -623,7 +695,8 @@ defmodule RsolvHost.Hostile do
 
   @doc """
   Runs the verify role with a v3 plan (framework phpunit, JUnit report) whose
-  sides run `spec.red` and `spec.green`, on a checkout under `ctx.tmp_dir`.
+  sides run `spec.red` and `spec.green`, on a checkout under `ctx.tmp_dir`,
+  with `spec.env` (a map) over the role's job env.
   A side script is `%{sql:, shell:, junit:}`: `sql` runs with `psql -X -At -v
   ON_ERROR_STOP=0` against the sidecar under the host-derived env, `shell` is
   bash lines run in TEST, and the JUnit report is written after both, one
@@ -648,6 +721,7 @@ defmodule RsolvHost.Hostile do
       dir
       |> VerifyDocker.checkout(base, executable: ["vendor/bin/phpunit"])
       |> put_in([:env, "RUNNER_ENVIRONMENT"], "github-hosted")
+      |> Map.update!(:env, &Map.merge(&1, Map.get(spec, :env, %{})))
 
     change = [
       {"hostile/side.sh", red, green},
