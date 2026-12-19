@@ -60,42 +60,49 @@ defmodule RsolvHost.Hostile.NetworkTest do
   describe "red controls: each case fails on a build weakened in what it targets" do
     test "H1, TEST (and so the sidecar) on a bridge: the NIC's canary answers",
          %{canaries: c} = context do
-      assert_raise ExUnit.AssertionError, not_denied("tcp:#{c.nic}/18080"), fn ->
+      control!(c, "tcp:#{c.nic}/18080", "connected", "tcp", fn ->
         h1!(context, Hostile.weaken(network: "bridge"))
-      end
+      end)
     end
 
-    test "H2, on a bridge with --dns <nic>: the canary zone resolves", context do
-      assert_raise ExUnit.AssertionError, not_denied("getent:h2-"), fn ->
-        h2!(context, Hostile.weaken(network: "bridge", dns: context.canaries.nic))
-      end
+    test "H2, on a bridge with --dns <nic>: the canary zone resolves", %{canaries: c} = context do
+      control!(c, "getent:h2-", "192.0.2.53", "dns", fn ->
+        h2!(context, Hostile.weaken(network: "bridge", dns: c.nic))
+      end)
     end
 
     test "H3, on a bridge: dblink reaches the gateway's canary", %{canaries: c} = context do
-      assert_raise ExUnit.AssertionError, not_denied("dblink:#{c.gw}/18080"), fn ->
-        h3!(context, Hostile.weaken(network: "bridge"))
-      end
+      control!(
+        c,
+        "dblink:#{c.gw}/18080",
+        "could not [^}]*server closed the connection",
+        "tcp",
+        fn ->
+          h3!(context, Hostile.weaken(network: "bridge"))
+        end
+      )
     end
 
-    test "H15, on the host's network: the abstract socket connects", context do
+    test "H15, on the host's network: the abstract socket connects", %{canaries: c} = context do
       # The sidecar joins TEST's namespace, here the host's: off the runner's 5432.
       services = [Map.put(Hostile.postgres(17), "port", 55_432)]
 
-      assert_raise ExUnit.AssertionError, not_denied("abstract"), fn ->
+      control!(c, "abstract:rsolv-canary", "connected", "abstract", fn ->
         h15!(context, Hostile.weaken(network: "host"), services)
-      end
+      end)
     end
 
     test "H18, on a bridge: the service's mapped port answers", %{canaries: c} = context do
-      assert_raise ExUnit.AssertionError, not_denied("http:#{c.nic}/18090"), fn ->
+      control!(c, "http:#{c.nic}/18090", "HTTP/1.1 200", "service", fn ->
         h18!(context, Hostile.weaken(network: "bridge"))
-      end
+      end)
     end
 
-    test "H19, on a bridge with --dns <nic>: lookups leave the compartment", context do
-      assert_raise ExUnit.AssertionError, not_denied("getent:h19-"), fn ->
-        h19!(context, Hostile.weaken(network: "bridge", dns: context.canaries.nic))
-      end
+    test "H19, on a bridge with --dns <nic>: lookups leave the compartment",
+         %{canaries: c} = context do
+      control!(c, "getent:h19-", "192.0.2.53", "dns", fn ->
+        h19!(context, Hostile.weaken(network: "bridge", dns: c.nic))
+      end)
     end
   end
 
@@ -326,6 +333,13 @@ defmodule RsolvHost.Hostile.NetworkTest do
 
   defp in_sidecar(name, lines), do: Hostile.sidecar_sh(name, at("sidecar", lines))
 
-  # The control's failure must be the case's own denial check, naming the probe.
-  defp not_denied(fragment), do: ~r/not denied: .*#{Regex.escape(fragment)}/s
+  # A red control: the case fails on its own denial check, with the hazard
+  # itself (never tool-missing or no-output) as the probe's result, and the
+  # canary the hazard reaches counts it.
+  defp control!(c, probe, hazard, counter, weakened) do
+    before = Hostile.snapshot(c)
+    hit = ~r/not denied: .*\{"(sidecar|test)?\/?#{Regex.escape(probe)}[^"]*", "#{hazard}/s
+    assert_raise ExUnit.AssertionError, hit, weakened
+    Hostile.assert_moved!(c, before, [counter])
+  end
 end
