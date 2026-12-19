@@ -104,8 +104,11 @@ defmodule RsolvHost.Sidecar do
       "PGPORT" => Integer.to_string(port),
       "PGUSER" => user,
       # The PATH prepend is what pins a bare name's client to the server's major.
-      # /usr/bin/<tool> (pg_wrapper) runs the newest client whatever this env
-      # says: it reads PGCLUSTER only without PGHOST (RFC-151 §3.4 residual).
+      # RFC-151 §3.4 residual: /usr/bin/<tool> (pg_wrapper) runs the newest
+      # client whatever this env says (it reads PGCLUSTER only without PGHOST),
+      # and a step reaches it when it calls that path, runs a login shell
+      # (`bash -lc`, `sh -l`: Debian's /etc/profile resets PATH) or rewrites
+      # PATH itself. A wrong client fails prepare, never a verdict.
       "PATH" => "/usr/lib/postgresql/#{m}/bin:" <> path
     }
 
