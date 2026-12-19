@@ -211,6 +211,8 @@ start() {
   if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
     ip link add "$link" type dummy
     touch "$dir/link.added"
+    # resolved ignores a link with no address; TEST-NET-1, a /32, routes nothing else.
+    ip addr add 192.0.2.254/32 dev "$link"
     ip link set "$link" up
     resolvectl dns "$link" "$ip"
     resolvectl domain "$link" '~canary.zone'

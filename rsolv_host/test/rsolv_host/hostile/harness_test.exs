@@ -70,10 +70,6 @@ defmodule RsolvHost.Hostile.HarnessTest do
       control!(c, Hostile.abstract(), "abstract:rsolv-canary", ~r/\Aconnected\z/, "abstract")
     end
 
-    test "ICMP echo to the NIC", %{canaries: c} do
-      control!(c, Hostile.icmp(c.nic), "icmp:#{c.nic}", ~r/\Areply\z/, "icmp")
-    end
-
     test "the SysV segment and queue", %{canaries: c} do
       control!(c, Hostile.shm(), "shm:0x52534f4c", ~r/\Aread\z/, "shm")
       control!(c, Hostile.msg(), "msg:0x52534f4c", ~r/\Asent\z/, "msg")
@@ -103,6 +99,14 @@ defmodule RsolvHost.Hostile.HarnessTest do
                ~r/\A192\.0\.2\.53\s/
 
       Hostile.assert_moved!(c, before, ["dns"])
+    end
+
+    # A runner may forbid unprivileged ping sockets (ping_group_range); Docker allows them in a container.
+    test "ICMP echo to the NIC", %{canaries: c} do
+      before = Hostile.snapshot(c)
+      probes = Hostile.in_container!([], Hostile.icmp(c.nic))
+      assert Hostile.probes!(probes, ["icmp:#{c.nic}"])["icmp:#{c.nic}"] == "reply"
+      Hostile.assert_moved!(c, before, ["icmp"])
     end
 
     test "the wireserver address is counted, never answered", %{canaries: c} do
