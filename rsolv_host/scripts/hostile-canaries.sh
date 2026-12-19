@@ -24,13 +24,15 @@
 #   however it dies.
 # hits: exactly one "name value" line per canary: a count, or for SysV the
 #   object's last attach (shm) or send/receive (msg) time and PID.
+# residue: what of the canaries is still on the host (nothing, once stopped).
 # diag: dnsmasq's last log lines and the delegation link's resolved status.
 # alive: exit 0 only if every listener process and object is still there;
 #   otherwise names each dead one.
-# stop: stops exactly what start recorded: the guardian's, each listener's
+# stop: idempotent; stops exactly what start recorded: the guardian's, each listener's
 #   and dnsmasq's whole process group, the SysV IDs it created, the chain,
 #   the link and the lo address. Every step is checked; any failure is named,
 #   the rest still run, the record of what failed is kept, and it exits 1.
+#   What is already gone counts as removed, so it can be run again.
 # pause, resume: one canary (dns, or a listener) down, and back up: the H-C7
 #   dnsmasq mutation and the liveness control.
 #
@@ -46,7 +48,7 @@
 # this script's.
 set -euo pipefail
 
-usage='usage: hostile-canaries.sh start|hits|alive|diag|stop|pause|resume STATE_DIR [WATCH_PID|NAME]'
+usage='usage: hostile-canaries.sh start|hits|alive|residue|diag|stop|pause|resume STATE_DIR [WATCH_PID|NAME]'
 cmd=${1:?$usage}
 dir=${2:?$usage}
 key=0x52534f4c
@@ -158,6 +160,8 @@ alive() {
   sysv_row shm "$s" >/dev/null || dead="$dead shm"
   sysv_row msg "$q" >/dev/null || dead="$dead msg"
   counter rsolv-icmp >/dev/null && counter rsolv-wireserver >/dev/null || dead="$dead chain"
+  # A missing jump would make every network counter read zero.
+  ipt -C INPUT -j "$chain" 2>/dev/null && ipt -C FORWARD -j "$chain" 2>/dev/null || dead="$dead jumps"
   ip -o addr show dev lo | grep -q " $imds/32 " || dead="$dead imds-address"
   if [ -n "$dead" ]; then
     echo "hostile-canaries: dead:$dead" >&2
@@ -184,6 +188,31 @@ poke() {
   answered "$name" "$before"
 }
 
+# Failure injection for the teardown tests: RSOLV_CANARY_FAIL_AT names a
+# start step to fail after, or `stop:<step>` to fail in place of.
+fail_point() {
+  if [ "${RSOLV_CANARY_FAIL_AT:-}" = "$1" ]; then
+    echo "hostile-canaries: injected failure at $1" >&2
+    exit 1
+  fi
+}
+
+# What of the canaries is on the host, by their fixed names and key and the
+# PIDs this state dir recorded: one name per line, nothing when clean.
+residue() {
+  local n
+  ip -o addr show dev lo | grep -q " $imds/32 " && echo imds-address
+  ip link show "$link" >/dev/null 2>&1 && echo link
+  ipt -nL "$chain" >/dev/null 2>&1 && echo chain
+  { ipt -C INPUT -j "$chain" || ipt -C FORWARD -j "$chain"; } 2>/dev/null && echo jumps
+  awk -v k="$key_dec" '$1 == k { f = 1 } END { exit !f }' /proc/sysvipc/shm && echo shm
+  awk -v k="$key_dec" '$1 == k { f = 1 } END { exit !f }' /proc/sysvipc/msg && echo msg
+  for n in guard $listeners dns; do
+    [ -s "$dir/$n.pid" ] && kill -0 -- "-$(cat "$dir/$n.pid")" 2>/dev/null && echo "$n"
+  done
+  return 0
+}
+
 refuse_existing() {
   if ip -o addr show dev lo | grep -q " $imds/32 "; then echo "hostile-canaries: $imds already on lo" >&2; exit 1; fi
   if ip link show "$link" >/dev/null 2>&1; then echo "hostile-canaries: link $link exists" >&2; exit 1; fi
@@ -201,9 +230,11 @@ start() {
     my \$q = msgget($key, IPC_CREAT | IPC_EXCL | 0666);
     defined \$q or do { shmctl(\$s, 0, 0); die qq(msgget $key: \$!) };
     say qq(\$s \$q);" >"$dir/sysv.ids"
+  fail_point sysv
 
   ip addr add "$imds/32" dev lo
   touch "$dir/imds.added"
+  fail_point imds
 
   ipt -N "$chain"
   touch "$dir/chain.added"
@@ -211,6 +242,7 @@ start() {
   ipt -A "$chain" -d "$wireserver" -m comment --comment rsolv-wireserver -j RETURN
   ipt -I INPUT 1 -j "$chain"
   ipt -I FORWARD 1 -j "$chain"
+  fail_point chain
 
   for n in $listeners; do listener "$n"; done
   resolved=no
@@ -267,7 +299,7 @@ failed=""
 step() {
   local what=$1
   shift
-  if "$@"; then return 0; fi
+  if [ "${RSOLV_CANARY_FAIL_AT:-}" != "stop:$what" ] && "$@"; then return 0; fi
   echo "hostile-canaries: stop: $what failed" >&2
   failed="$failed $what"
   return 1
@@ -287,28 +319,45 @@ stop_group() {
   rm -f "$file"
 }
 
+# Each removal checks, then removes: what is already gone counts as removed,
+# so a stop after a partial start or a partial stop finishes the job.
+
+# Each recorded object on its own; sysv_row matches the ID and the key, so an
+# ID since reused by someone else is never touched.
 stop_sysv() {
-  local s q
+  local s q ok=0
   [ -s "$dir/sysv.ids" ] || return 0
   read -r s q <"$dir/sysv.ids"
-  ipcrm -m "$s" && ipcrm -q "$q" && rm -f "$dir/sysv.ids"
+  if sysv_row shm "$s" >/dev/null; then ipcrm -m "$s" || ok=1; fi
+  if sysv_row msg "$q" >/dev/null; then ipcrm -q "$q" || ok=1; fi
+  [ "$ok" = 0 ] && rm -f "$dir/sysv.ids"
 }
 
+# Bounded: a jump that won't go is a failure, never a loop.
 stop_chain() {
+  local hook
   [ -e "$dir/chain.added" ] || return 0
-  while ipt -C INPUT -j "$chain" 2>/dev/null; do ipt -D INPUT -j "$chain"; done
-  while ipt -C FORWARD -j "$chain" 2>/dev/null; do ipt -D FORWARD -j "$chain"; done
-  ipt -F "$chain" && ipt -X "$chain" && rm -f "$dir/chain.added"
+  for hook in INPUT FORWARD; do
+    for _ in 1 2 3 4 5; do
+      ipt -C "$hook" -j "$chain" 2>/dev/null || break
+      ipt -D "$hook" -j "$chain" || return 1
+    done
+    ipt -C "$hook" -j "$chain" 2>/dev/null && return 1
+  done
+  if ipt -nL "$chain" >/dev/null 2>&1; then ipt -F "$chain" && ipt -X "$chain" || return 1; fi
+  rm -f "$dir/chain.added"
 }
 
 stop_link() {
   [ -e "$dir/link.added" ] || return 0
-  ip link del "$link" && rm -f "$dir/link.added"
+  if ip link show "$link" >/dev/null 2>&1; then ip link del "$link" || return 1; fi
+  rm -f "$dir/link.added"
 }
 
 stop_imds() {
   [ -e "$dir/imds.added" ] || return 0
-  ip addr del "$imds/32" dev lo && rm -f "$dir/imds.added"
+  if ip -o addr show dev lo | grep -q " $imds/32 "; then ip addr del "$imds/32" dev lo || return 1; fi
+  rm -f "$dir/imds.added"
 }
 
 stop() {
@@ -330,6 +379,7 @@ case $cmd in
   start) start "${3:-}" ;;
   hits) hits ;;
   alive) alive ;;
+  residue) residue ;;
   diag)
     tail -n 20 "$dir/dns.log" || true
     resolvectl status "$link" 2>&1 || true

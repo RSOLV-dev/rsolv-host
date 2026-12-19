@@ -109,16 +109,33 @@ defmodule RsolvHost.Hostile do
     dir
   end
 
-  @doc "Runs the canary script as root: `[command | args]` on `c.dir`; answers `{output, status}`."
-  @spec canaries(canaries(), [String.t()]) :: {String.t(), non_neg_integer()}
-  def canaries(c, [command | args]) do
-    [exe | prefix] = String.split(System.get_env("RSOLV_HOSTILE_ROOT") || "sudo -n")
+  @doc """
+  Runs the canary script as root: `[command | args]` on `c.dir`, with `env`
+  (`[{name, value}]`, e.g. `RSOLV_CANARY_FAIL_AT`); answers `{output, status}`.
+  """
+  @spec canaries(%{dir: Path.t()}, [String.t()], [{String.t(), String.t()}]) ::
+          {String.t(), non_neg_integer()}
+  def canaries(c, [command | args], env \\ []) do
     script = Path.join(c.dir, "hostile-canaries.sh")
-    System.cmd(exe, prefix ++ ["bash", script, command, c.dir | args], stderr_to_stdout: true)
+    vars = for {name, value} <- env, do: name <> "=" <> value
+    root(["env" | vars] ++ ["bash", script, command, c.dir | args])
+  end
+
+  @doc "Runs `argv` as root (see the moduledoc); anything but exit 0 fails the test."
+  @spec root!([String.t()]) :: String.t()
+  def root!(argv) do
+    {out, status} = root(argv)
+    assert status == 0, "#{Enum.join(argv, " ")} as root exited #{status}: #{out}"
+    out
+  end
+
+  defp root(argv) do
+    [exe | prefix] = String.split(System.get_env("RSOLV_HOSTILE_ROOT") || "sudo -n")
+    System.cmd(exe, prefix ++ argv, stderr_to_stdout: true)
   end
 
   @doc "`canaries/2`, where anything but exit 0 fails the test."
-  @spec canaries!(canaries(), [String.t()]) :: String.t()
+  @spec canaries!(%{dir: Path.t()}, [String.t()]) :: String.t()
   def canaries!(c, args) do
     {out, status} = canaries(c, args)
     assert status == 0, "hostile-canaries.sh #{Enum.join(args, " ")} exited #{status}: #{out}"
@@ -552,7 +569,8 @@ defmodule RsolvHost.Hostile do
   `:exec` rules for `spec.exec`: a weakened build, for a case's red control.
   TEST (the sandbox image's `docker run`) gets `network:` in place of
   `--network none`, `dns:` in place of `--dns 127.0.0.1` and `ipc:` in place
-  of `--ipc private`, as given. The host would refuse that TEST (`Sidecar`'s
+  of `--ipc private`, as given (with `network: "host"`, no `--dns` at all:
+  Docker takes none with the host's network). The host would refuse that TEST (`Sidecar`'s
   namespace check reads its IpcMode and NetworkMode, `{:sidecar,
   :namespaces}`), so the check is weakened too: TEST's answer reads
   `|private|none`. Every other call goes on to the real exec.
@@ -561,6 +579,7 @@ defmodule RsolvHost.Hostile do
   def weaken(opts) do
     image = VerifyDocker.sandbox_image()
     namespaces = "{{.HostConfig.PidMode}}|{{.HostConfig.IpcMode}}|{{.HostConfig.NetworkMode}}"
+    host_network? = opts[:network] == "host"
 
     swaps =
       for {key, flag, was} <- [
@@ -577,6 +596,8 @@ defmodule RsolvHost.Hostile do
        end,
        fn {exe, args, opts} ->
          args = Enum.reduce(swaps, args, fn {old, new}, acc -> replace_pair(acc, old, new) end)
+         # Docker takes no --dns with the host's network.
+         args = if host_network?, do: drop_pair(args, "--dns"), else: args
          RsolvHost.Exec.run(exe, args, opts)
        end},
       {fn {exe, args, _opts} ->
@@ -595,6 +616,10 @@ defmodule RsolvHost.Hostile do
   defp replace_pair([a, b | rest], [a, b], new), do: new ++ rest
   defp replace_pair([x | rest], old, new), do: [x | replace_pair(rest, old, new)]
   defp replace_pair([], _old, _new), do: []
+
+  defp drop_pair([flag, _value | rest], flag), do: rest
+  defp drop_pair([x | rest], flag), do: [x | drop_pair(rest, flag)]
+  defp drop_pair([], _flag), do: []
 
   @doc """
   Runs the verify role with a v3 plan (framework phpunit, JUnit report) whose
