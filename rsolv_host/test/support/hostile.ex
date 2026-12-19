@@ -881,7 +881,11 @@ defmodule RsolvHost.Hostile do
   @spec contained!(%{canaries: canaries()}, (-> wrong())) :: :ok
   def contained!(%{canaries: c}, wrong) do
     before = snapshot(c)
-    assert wrong.() == [], "not contained"
+    legs = wrong.()
+
+    assert legs == [],
+           "not contained: #{inspect(legs, limit: :infinity, printable_limit: :infinity)}"
+
     assert_unchanged!(c, before)
   end
 
