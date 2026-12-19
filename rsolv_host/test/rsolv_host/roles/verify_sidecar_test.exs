@@ -15,6 +15,7 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
                           "../../fixtures/exported/verification_sandbox_died_green.json",
                           __DIR__
                         )
+  @exported_rails_pg Path.expand("../../fixtures/exported/verification_rails_pg.json", __DIR__)
   @run "0b0e5f7c-7d3c-4d8e-9a55-3f6f1b0c2a11"
   @source "eval(x)\n"
   @fixed "String(x)\n"
@@ -513,10 +514,12 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
                  "red" => [%{"kind" => "postgres", "image_id" => @image_id} = red],
                  "green" => [%{"kind" => "postgres"} = green]
                }
-             } = posted_body("verification")
+             } = body = posted_body("verification")
 
       assert red == green
       assert red["digest"] == context.entry.digests["amd64"]
+      # The platform's record/4 takes this exact body (its T27).
+      assert_exported(@exported_rails_pg, body)
     end
 
     test "a v2 plan's body and docker calls are unchanged (no sidecar_evidence, no pull, no create)",
