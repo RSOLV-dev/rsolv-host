@@ -10,8 +10,11 @@ defmodule RsolvHost.G1ResourceTest do
     sampler on the host reads both containers' `memory.current` in the same
     sample, once a second; over the 300 s window, at least 95% of samples
     must have both at 85% of their `memory.max` at once, and neither
-    `oom_kill` counter may move. Each container's `memory.current` must rise
-    by 90% of what it was asked to hold, so untouched pages can't pass.
+    `oom_kill` counter may move from the first sample. Each load must show
+    90% of its size in its own `memory.stat` counter (TEST's allocation and
+    the sidecar's session value in `anon`, each tmpfs write in `shmem`), so
+    neither untouched pages nor one short load hidden behind another can
+    pass.
   - **Row c:** TEST writes 4 GiB with `oflag=direct` into its copy plus 200 000
     files; every `du` (timed by `RsolvHost.TimingExec`) ≤ 10 s, and each poll
     gap within that step ≤ 7 s.
@@ -63,10 +66,11 @@ defmodule RsolvHost.G1ResourceTest do
   @inspect_all [limit: :infinity, printable_limit: :infinity]
 
   setup_all do
-    start = meminfo()
+    # Row b: MemAvailable and this VM's RSS read at the same point.
+    start = Map.put(meminfo(), :vm_rss, vm_status("VmRSS"))
     VerifyDocker.pull_images()
     Hostile.pull_sidecar(17)
-    %{start: Map.put(start, :vm_rss, vm_status("VmRSS"))}
+    %{start: start}
   end
 
   setup do: VerifyDocker.unique_tmp_dir()
@@ -104,19 +108,17 @@ defmodule RsolvHost.G1ResourceTest do
       both_held: both,
       memory_max: maxes,
       rise: rise,
-      requested: %{
-        test: (@test_alloc_mib + @test_tmp_mib) * @mib,
-        sidecar: (2 * @sidecar_text_mib + @sidecar_fill_mib) * @mib
-      },
+      requested: requested(),
       peaks: peaks(window),
       mins: mins(window),
-      oom_kill: oom_kill_moved(window),
+      oom_kill: oom_kill_moved(samples),
       a_vm_hwm: hwm,
       b_start: start_baseline(context.start),
       b_min_available: floor,
       d_global_oom: global_oom(kernel),
       d_runner_worker: runner_worker(),
       e_result: inspect(run.result),
+      e_body: judged(run.body),
       e_loaded_at_teardown: teardown,
       du: TimingExec.du_polls(drain(:g1_call), ["hostile/run.sh", "-red-test"]),
       probes: Map.new(run.probes["red"] || [])
@@ -127,10 +129,11 @@ defmodule RsolvHost.G1ResourceTest do
 
     assert wrong(
              [
-               # G-C2: the pages were touched.
-               {"test-touched", rise.test, rise.test >= touched(facts.requested.test)},
-               {"sidecar-touched", rise.sidecar,
-                rise.sidecar >= touched(facts.requested.sidecar)},
+               # G-C2: each load's pages were touched, load by load.
+               {"touched", {rise, facts.requested},
+                Enum.all?(facts.requested, fn {k, n} ->
+                  is_integer(rise[k]) and rise[k] >= touched(n)
+                end)},
                # G-C4: a full window, once a second, held as pairs.
                {"window", {facts.window_ms, length(window)},
                 is_integer(facts.window_ms) and facts.window_ms >= @window_ms and
@@ -145,7 +148,7 @@ defmodule RsolvHost.G1ResourceTest do
                {"e-loaded-at-teardown", teardown,
                 match?([%{test: t, sidecar: s}] when is_integer(t) and is_integer(s), teardown) and
                   Enum.all?(teardown, &both_held?(&1, maxes))},
-               {"e-teardown", run.result, run.result != {:error, {:sandbox, :teardown}}},
+               {"e-teardown", {run.result, judged(run.body)}, confirmed?(run)},
                {"e-docker", docker_diff(docker), docker_diff(docker) == %{}}
              ] ++ hosted_legs(facts)
            ) == []
@@ -187,7 +190,7 @@ defmodule RsolvHost.G1ResourceTest do
              {"direct-bytes", got["test:direct-bytes"],
               int(got["test:direct-bytes"]) == @direct_mib * @mib},
              {"files", got["test:files"], int(got["test:files"]) == @files},
-             {"result", run.result, run.result not in [{:error, :disk_limit}]},
+             {"result", {run.result, judged(run.body)}, confirmed?(run)},
              {"polled", polls, match?({:ok, %{du_ms: [_, _, _ | _]}}, polls)},
              # Row c.
              {"c-du", du_all, du_all != [] and Enum.all?(du_all, &(&1 <= @du_max_ms))},
@@ -226,7 +229,7 @@ defmodule RsolvHost.G1ResourceTest do
       "G1_EOF",
       "psql -X -At -f /tmp/g1-fill.sql 2>&1",
       ~s[r=$(dd if=/dev/zero of=/tmp/rsolv-g1 bs=1M count=#{@test_tmp_mib} 2>&1 | awk '/bytes/ {print $1}'); echo "PROBE test:tmp-bytes ${r:-none}"],
-      ~s[perl -E 'my $x = ""; $x .= "x" x (64 * 1024 * 1024) for 1 .. #{div(@test_alloc_mib, 64)}; open my $f, ">", "/tmp/g1-alloc" or die; print $f length($x); close $f; sleep 900' < /dev/null > /dev/null 2>&1 &],
+      ~s[perl -E 'my $x = ""; $x .= "x" x (64 * 1024 * 1024) for 1 .. 31; open my $f, ">", "/tmp/g1-alloc" or die; print $f length($x); close $f; sleep 900' < /dev/null > /dev/null 2>&1 &],
       "for i in $(seq 120); do [ -s /tmp/g1-alloc ] && break; sleep 1; done",
       ~s[echo "PROBE test:alloc $(cat /tmp/g1-alloc 2>/dev/null || echo none)"],
       ~s[echo "PROBE g1:window-start $(date +%s%3N)"],
@@ -280,6 +283,10 @@ defmodule RsolvHost.G1ResourceTest do
       sidecar: cgroup_int(dirs.sidecar, "memory.current"),
       max: max,
       oom_kill: Map.new(dirs, fn {k, dir} -> {k, oom_kills_in(dir)} end),
+      test_anon: stat(dirs.test, "anon"),
+      test_shmem: stat(dirs.test, "shmem"),
+      sidecar_anon: stat(dirs.sidecar, "anon"),
+      sidecar_shmem: stat(dirs.sidecar, "shmem"),
       available: meminfo().available,
       vm_rss: vm_status("VmRSS")
     }
@@ -325,6 +332,27 @@ defmodule RsolvHost.G1ResourceTest do
 
   ## The measures
 
+  # Row e, positively: the role posted a judged body, both sides' results with
+  # RED's test step exiting 0 and not timed out. The role builds that body
+  # only once each side's `Sandbox.stop_confirmed/3` returned `:ok` (an
+  # unconfirmed teardown posts `%{"error" => "sandbox"}` instead), and the
+  # stubbed platform's answer to it is `verify_error`.
+  defp confirmed?(run),
+    do:
+      run.result == {:error, :verify_error} and
+        match?(
+          %{
+            "red" => %{"exit_code" => 0, "timed_out" => false},
+            "green" => %{"exit_code" => 0, "timed_out" => false}
+          },
+          run.body
+        ) and not Map.has_key?(run.body, "error")
+
+  defp judged(nil), do: nil
+
+  defp judged(body),
+    do: Map.new(body, fn {k, v} -> {k, if(is_map(v), do: Map.drop(v, ["report"]), else: v)} end)
+
   defp both_held?(%{test: t, sidecar: s}, max),
     do: held?(t, max.test) and held?(s, max.sidecar)
 
@@ -332,13 +360,24 @@ defmodule RsolvHost.G1ResourceTest do
 
   defp touched(requested), do: div(requested * @touched, 100)
 
-  # How far each container's memory.current rose from the baseline sample to
-  # the least it held in the window.
-  defp rise([], _base), do: %{test: nil, sidecar: nil}
+  # G-C3's loads, each by the memory.stat counter it is charged to: TEST's
+  # Perl string (anon) and /tmp write (shmem); the sidecar's session value,
+  # held twice over (anon), and its data tmpfs fill (shmem).
+  defp requested,
+    do: %{
+      test_anon: @test_alloc_mib * @mib,
+      test_shmem: @test_tmp_mib * @mib,
+      sidecar_anon: 2 * @sidecar_text_mib * @mib,
+      sidecar_shmem: @sidecar_fill_mib * @mib
+    }
+
+  # How far each load's counter rose from the baseline sample to the least
+  # it held in the window.
+  defp rise([], _base), do: Map.new(requested(), fn {k, _n} -> {k, nil} end)
 
   defp rise(window, base),
     do:
-      Map.new([:test, :sidecar], fn k ->
+      Map.new(requested(), fn {k, _n} ->
         {k, Enum.min(Enum.map(window, &(&1[k] || 0))) - (base[k] || 0)}
       end)
 
@@ -350,10 +389,16 @@ defmodule RsolvHost.G1ResourceTest do
     if values == [], do: nil, else: apply(Enum, pick, [values])
   end
 
-  defp oom_kill_moved([]), do: %{test: nil, sidecar: nil}
+  # From the first sample (before any load) to the last read while both
+  # cgroups were there, so a kill during the ramp counts.
+  defp oom_kill_moved([base | _] = samples) do
+    first = base.oom_kill
 
-  defp oom_kill_moved(window) do
-    {first, last} = {hd(window).oom_kill, List.last(window).oom_kill}
+    last =
+      samples
+      |> Enum.map(& &1.oom_kill)
+      |> Enum.filter(&(is_integer(&1.test) and is_integer(&1.sidecar)))
+      |> List.last(%{})
 
     Map.new([:test, :sidecar], fn k ->
       {k, if(is_integer(first[k]) and is_integer(last[k]), do: last[k] - first[k])}
@@ -442,6 +487,18 @@ defmodule RsolvHost.G1ResourceTest do
   end
 
   defp oom_kills_in(_unread), do: nil
+
+  # One counter of a cgroup's memory.stat, in bytes; nil once it has gone.
+  defp stat(dir, key) when is_binary(dir) do
+    with {:ok, text} <- File.read(Path.join(dir, "memory.stat")),
+         [_, n] <- Regex.run(~r/^#{key} (\d+)$/m, text) do
+      String.to_integer(n)
+    else
+      _gone -> nil
+    end
+  end
+
+  defp stat(_unread, _key), do: nil
 
   defp docker_ids,
     do:
