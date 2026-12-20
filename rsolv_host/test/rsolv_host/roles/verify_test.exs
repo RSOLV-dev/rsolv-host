@@ -725,7 +725,9 @@ defmodule RsolvHost.Roles.VerifyTest do
         result = Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: 1_500])
 
         assert Outcome.exit_code(result) == 3
-        assert System.monotonic_time(:millisecond) - start < 3_000
+        # The 1.5 s deadline, not the day: 30 s holds with every core busy
+        # (8.4 s measured; 3 s failed).
+        assert System.monotonic_time(:millisecond) - start < 30_000
       end
     end
   end
@@ -1242,8 +1244,11 @@ defmodule RsolvHost.Roles.VerifyTest do
          end, {:error, :timeout}}
       ])
 
+      # RED gets 3 s: the copy before `docker network create` must fit what's
+      # left of it with every core busy (a 500 ms share ran out mid-copy, and
+      # the copy, not the network, met the deadline).
       result =
-        Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: 5 * 60_000 + 1_000])
+        Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: 5 * 60_000 + 6_000])
 
       assert_received {:request, "verification", %{"error" => "sandbox"}}
       assert result == {:error, {:sandbox, :deadline}}
@@ -1265,7 +1270,9 @@ defmodule RsolvHost.Roles.VerifyTest do
          end}
       ])
 
-      Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: 5 * 60_000 + 4_000])
+      # RED gets 4 s, so the test is given at least a whole second with every
+      # core busy (a 2 s share ran out before the test started).
+      Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: 5 * 60_000 + 8_000])
 
       assert %{"red" => red} = body()
       assert red == %{"exit_code" => 1, "timed_out" => false, "report" => ""}
@@ -1677,10 +1684,10 @@ defmodule RsolvHost.Roles.VerifyTest do
     end
 
     for side <- ["red", "green"],
-        {label, answer} <- [
-          {"exits 1", Macro.escape({:ok, %{status: 1, output: "boom"}})},
-          {"times out", quote(do: in_container_timeout())},
-          {"floods its output", Macro.escape({:error, :output_too_large})}
+        {label, answer, budget_ms} <- [
+          {"exits 1", Macro.escape({:ok, %{status: 1, output: "boom"}}), 5 * 60_000 + 60_000},
+          {"times out", quote(do: in_container_timeout()), 5 * 60_000 + 8_000},
+          {"floods its output", Macro.escape({:error, :output_too_large}), 5 * 60_000 + 60_000}
         ] do
       test "a #{side} TEST prepare step that #{label} is prepare_failed_#{side}, and the test never runs",
            context do
@@ -1690,9 +1697,11 @@ defmodule RsolvHost.Roles.VerifyTest do
           {&(runs?(&1, "bundle") and side?(&1, unquote(side))), unquote(answer)}
         ])
 
-        # A budget that leaves each side seconds, so a step that times out
-        # does so on its clamped limit.
-        Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: 5 * 60_000 + 8_000])
+        # A step that times out does so on its clamped limit, so that budget
+        # leaves each side seconds; the others take no time, so theirs leaves
+        # BUILD, its copies and TEST's start 30 s a side (a 4 s share ran out
+        # before the step with every core busy).
+        Verify.run(%{issue: 7}, context.env, deps(context) ++ [budget_ms: unquote(budget_ms)])
 
         assert body()["error"] == "prepare_failed_" <> unquote(side)
         refute Enum.any?(events(unquote(side)), &match?({:test, _, _}, &1))

@@ -410,6 +410,12 @@ defmodule RsolvHost.RelayTest do
   describe "run_session/5 budgets, against a server that answers over time" do
     alias RsolvHost.{DripServer, StaticKeeper}
 
+    # Each session gets 300 ms. What would run past it takes @never_ms, and
+    # ending at the deadline means ending well before that: under @cut_ms,
+    # which holds with every core busy (2.3 s measured; 1 s failed).
+    @never_ms 30_000
+    @cut_ms 10_000
+
     @routes %{
       {"POST", "/api/v1/validation/start"} =>
         {:json, 200, %{session_id: "s1", stream_url: "/api/v1/validation/stream/s1"}},
@@ -445,10 +451,10 @@ defmodule RsolvHost.RelayTest do
           {"a frame that never ends", "a"}
         ] do
       test "a stream of #{name}, every 100 ms, ends at the deadline" do
-        keeper = drip_platform(%{@stream => {:drip, unquote(chunk), 100, 40}})
+        keeper = drip_platform(%{@stream => {:drip, unquote(chunk), 100, div(@never_ms, 100)}})
 
         assert {{:error, :session_timeout}, elapsed} = timed_run(keeper, 300)
-        assert elapsed < 1_000
+        assert elapsed < @cut_ms
       end
     end
 
@@ -461,13 +467,13 @@ defmodule RsolvHost.RelayTest do
       FakeExec.script([
         {fn {"docker", ["exec" | _], _} -> true end,
          fn _call ->
-           Process.sleep(3_000)
+           Process.sleep(@never_ms)
            {:ok, %{status: 0, output: "{}"}}
          end}
       ])
 
       assert {{:error, :session_timeout}, elapsed} = timed_run(keeper, 300)
-      assert elapsed < 1_000
+      assert elapsed < @cut_ms
     end
 
     test "a start, status or tool response that doesn't answer ends at the deadline" do
@@ -475,14 +481,14 @@ defmodule RsolvHost.RelayTest do
       sandbox_answers({:ok, %{status: 0, output: "{}"}})
 
       for overrides <- [
-            %{{"POST", "/api/v1/validation/start"} => {:hang, 3_000}},
+            %{{"POST", "/api/v1/validation/start"} => {:hang, @never_ms}},
             %{
               @stream => {:drip, "", 100, 0},
-              {"GET", "/api/v1/validation/status/s1"} => {:hang, 3_000}
+              {"GET", "/api/v1/validation/status/s1"} => {:hang, @never_ms}
             },
             %{
               @stream => tool_stream,
-              {"POST", "/api/v1/validation/tool_response/s1"} => {:hang, 3_000}
+              {"POST", "/api/v1/validation/tool_response/s1"} => {:hang, @never_ms}
             }
           ] do
         keeper = drip_platform(overrides)
@@ -491,7 +497,7 @@ defmodule RsolvHost.RelayTest do
         assert {{:error, reason} = result, elapsed} = timed_run(keeper, 300)
         assert reason in [:session_timeout, {:transport, :timeout}]
         assert RsolvHost.Outcome.exit_code(result) == 3
-        assert elapsed < 1_000, inspect(Map.keys(overrides))
+        assert elapsed < @cut_ms, inspect(Map.keys(overrides))
       end
     end
 
@@ -506,7 +512,7 @@ defmodule RsolvHost.RelayTest do
       sandbox_answers({:ok, %{status: 0, output: "{}"}})
 
       assert {{:error, :session_timeout}, elapsed} = timed_run(keeper, 300)
-      assert elapsed < 1_000
+      assert elapsed < @cut_ms
     end
   end
 end
