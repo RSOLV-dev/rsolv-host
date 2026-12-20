@@ -228,53 +228,90 @@ defmodule RsolvHost.ReleaseTest do
   end
 
   describe "PatchLauncher.execute/1" do
-    @patched_sha "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"
+    @patched %{
+      "erlang_launcher.zig" => "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070",
+      "wrapper.zig" => "fe185a45878130319ec70e4a092c4d75831955b3875b20615e4ea1c9829dfa52",
+      "rsolvhost.zig" => "0f7136db3061690be151854577bb909afad783518a0084e9cb955a142bade8db"
+    }
+    # patch => {the file it's detected by, its marker there, the files it touches}
+    @patches %{
+      "burrito-launcher-env.patch" =>
+        {"erlang_launcher.zig", "rsolvhostScrubEnv", ["erlang_launcher.zig"]},
+      "burrito-atomic-install.patch" =>
+        {"wrapper.zig", "rsolvhostInstall", ["wrapper.zig", "rsolvhost.zig"]}
+    }
 
-    # Burrito 1.6.0's own launcher, in a copy of its src/ under tmp_dir.
+    # Burrito 1.6.0's own sources, in a copy of its src/ under tmp_dir.
     defp burrito_copy(tmp_dir) do
       src = Path.join(tmp_dir, "src")
       File.mkdir_p!(src)
-      launcher = Path.join(src, "erlang_launcher.zig")
-      File.cp!(Path.join(Mix.Project.deps_paths()[:burrito], "src/erlang_launcher.zig"), launcher)
+      deps_src = Path.join(Mix.Project.deps_paths()[:burrito], "src")
 
-      if File.read!(launcher) =~ "rsolvhostScrubEnv" do
-        patch = Path.expand("../../patches/burrito-launcher-env.patch", __DIR__)
-        {_out, 0} = System.cmd("patch", ["--batch", "-R", "-p1", "-d", tmp_dir, "-i", patch])
+      for {patch, {detect, marker, files}} <- @patches do
+        for file <- files,
+            File.exists?(Path.join(deps_src, file)),
+            do: File.cp!(Path.join(deps_src, file), Path.join(src, file))
+
+        if File.read!(Path.join(src, detect)) =~ marker do
+          patch = Path.expand("../../patches/#{patch}", __DIR__)
+          {_out, 0} = System.cmd("patch", ["--batch", "-R", "-p1", "-d", tmp_dir, "-i", patch])
+        end
       end
 
-      {struct(Burrito.Builder.Context, self_dir: tmp_dir, extra_build_env: [], halted: false),
-       launcher}
+      struct(Burrito.Builder.Context, self_dir: tmp_dir, extra_build_env: [], halted: false)
     end
 
+    defp src_sha256(tmp_dir, file), do: tmp_dir |> Path.join("src/#{file}") |> sha256_of()
     defp sha256_of(path), do: path |> File.read!() |> sha256()
 
-    test "when the launcher is Burrito 1.6.0's, patches it to scrub the VM's environment",
+    test "when the sources are Burrito 1.6.0's, patches the launcher to scrub the VM's environment and the wrapper to install atomically",
          %{tmp_dir: tmp_dir} do
-      {context, launcher} = burrito_copy(tmp_dir)
+      context = burrito_copy(tmp_dir)
+      refute File.exists?(Path.join(tmp_dir, "src/rsolvhost.zig"))
 
       assert Release.PatchLauncher.execute(context) == context
-      assert sha256_of(launcher) == @patched_sha
-      assert File.read!(launcher) =~ "rsolvhostScrubEnv(env_map);"
+
+      for {file, sha} <- @patched, do: assert(src_sha256(tmp_dir, file) == sha, file)
+
+      assert File.read!(Path.join(tmp_dir, "src/erlang_launcher.zig")) =~
+               "rsolvhostScrubEnv(env_map);"
+
+      assert File.read!(Path.join(tmp_dir, "src/wrapper.zig")) =~
+               "try rsolvhostInstall(io, arena, install_dir, metadata_path);"
     end
 
-    test "when the launcher is already patched, leaves it as it is", %{tmp_dir: tmp_dir} do
-      {context, launcher} = burrito_copy(tmp_dir)
+    test "when the sources are already patched, leaves them as they are", %{tmp_dir: tmp_dir} do
+      context = burrito_copy(tmp_dir)
       Release.PatchLauncher.execute(context)
 
       assert Release.PatchLauncher.execute(context) == context
-      assert sha256_of(launcher) == @patched_sha
+      for {file, sha} <- @patched, do: assert(src_sha256(tmp_dir, file) == sha, file)
     end
 
-    test "when the launcher is neither (another Burrito), raises and leaves it",
-         %{tmp_dir: tmp_dir} do
-      {context, launcher} = burrito_copy(tmp_dir)
-      File.write!(launcher, "pub fn launch() void {}\n")
+    for file <- ["erlang_launcher.zig", "wrapper.zig"] do
+      test "when #{file} is neither (another Burrito), raises and leaves it", %{tmp_dir: tmp_dir} do
+        context = burrito_copy(tmp_dir)
+        path = Path.join(tmp_dir, "src/#{unquote(file)}")
+        File.write!(path, "pub fn main() void {}\n")
 
-      assert_raise Mix.Error, ~r/erlang_launcher.zig/, fn ->
-        Release.PatchLauncher.execute(context)
+        assert_raise Mix.Error, ~r/#{Regex.escape(unquote(file))}/, fn ->
+          Release.PatchLauncher.execute(context)
+        end
+
+        assert File.read!(path) == "pub fn main() void {}\n"
       end
+    end
 
-      assert File.read!(launcher) == "pub fn launch() void {}\n"
+    test "when an rsolvhost.zig that isn't the patch's is already there, raises and leaves it",
+         %{tmp_dir: tmp_dir} do
+      context = burrito_copy(tmp_dir)
+      path = Path.join(tmp_dir, "src/rsolvhost.zig")
+      File.write!(path, "pub fn sweep() void {}\n")
+
+      assert_raise Mix.Error, ~r/rsolvhost\.zig/, fn -> Release.PatchLauncher.execute(context) end
+
+      assert File.read!(path) == "pub fn sweep() void {}\n"
+      assert src_sha256(tmp_dir, "wrapper.zig") != @patched["wrapper.zig"]
     end
   end
 end

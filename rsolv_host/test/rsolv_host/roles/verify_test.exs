@@ -1093,7 +1093,11 @@ defmodule RsolvHost.Roles.VerifyTest do
         ])
 
         assert run(context) == {:outcome, :verify_failed, false}
-        assert_received {:request, "verification", %{"error" => "install_failed_green"}}
+
+        # A "sandbox" error here once on CI (host, arm), unreproduced; the
+        # role's output says which (the disk watchdog warns there).
+        assert_received {:request, "verification", %{"error" => "install_failed_green"}},
+                        "role output: " <> elem(StringIO.contents(context.io), 1)
       end
     end
 

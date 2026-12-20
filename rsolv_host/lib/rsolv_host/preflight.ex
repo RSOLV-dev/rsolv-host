@@ -9,7 +9,9 @@ defmodule RsolvHost.Preflight do
   `ERL_OTP<n>_FLAGS`), `ERL_LIBS`, `ERL_COMPILER_OPTIONS` or `EMU`. Those can
   re-enable crash dumps, add code paths or pick another emulator.
 
-  This is the second layer. The patched Burrito wrapper
+  This is the second layer. The patched Burrito wrapper refuses an install
+  dir outside `$RUNNER_TEMP` before it extracts anything
+  (`patches/burrito-atomic-install.patch`), and its launcher
   (`patches/burrito-launcher-env.patch`) already refuses the same variables,
   and clears `LD_*` and `EMU`, before it starts `erlexec`: `-s`/`-eval` in a
   flag variable would run after boot, and the loader variables act before any

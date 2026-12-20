@@ -120,7 +120,11 @@ jobs:
           downloads=$(find "$XDG_CACHE_HOME" -path '*burrito*' -type f | wc -l)
           echo "files in Burrito's download cache: $downloads"
           test "$downloads" -eq 0
+      - name: Unit-test the wrapper's install primitives (patches/burrito-atomic-install.patch)
+        run: cd deps/burrito/src && zig test rsolvhost.zig
       - name: Smoke-test the real binary
+        # smoke.sh bounds each run of the binary; this bounds the whole step.
+        timeout-minutes: 15
         run: scripts/smoke.sh "burrito_out/rsolv_host_linux_$ARCH" --online
       - name: Record the artifact's digest
         run: |
