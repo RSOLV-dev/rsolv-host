@@ -230,23 +230,29 @@ defmodule RsolvHost.ReleaseTest do
   describe "PatchLauncher.execute/1" do
     @patched %{
       "erlang_launcher.zig" => "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070",
-      "wrapper.zig" => "fd23b1a8ce9eac02e861d851f8411e43585f35e610fcb5dbaef9d46282411948"
+      "wrapper.zig" => "fe185a45878130319ec70e4a092c4d75831955b3875b20615e4ea1c9829dfa52",
+      "rsolvhost.zig" => "b306a41e6b763ce3751056524139842e95e6980dc41d82131a3116244547a703"
     }
+    # patch => {the file it's detected by, its marker there, the files it touches}
     @patches %{
-      "erlang_launcher.zig" => {"burrito-launcher-env.patch", "rsolvhostScrubEnv"},
-      "wrapper.zig" => {"burrito-atomic-install.patch", "rsolvhostInstall"}
+      "burrito-launcher-env.patch" =>
+        {"erlang_launcher.zig", "rsolvhostScrubEnv", ["erlang_launcher.zig"]},
+      "burrito-atomic-install.patch" =>
+        {"wrapper.zig", "rsolvhostInstall", ["wrapper.zig", "rsolvhost.zig"]}
     }
 
-    # Burrito 1.6.0's own launcher and wrapper, in a copy of its src/ under tmp_dir.
+    # Burrito 1.6.0's own sources, in a copy of its src/ under tmp_dir.
     defp burrito_copy(tmp_dir) do
       src = Path.join(tmp_dir, "src")
       File.mkdir_p!(src)
+      deps_src = Path.join(Mix.Project.deps_paths()[:burrito], "src")
 
-      for {file, {patch, marker}} <- @patches do
-        path = Path.join(src, file)
-        File.cp!(Path.join(Mix.Project.deps_paths()[:burrito], Path.join("src", file)), path)
+      for {patch, {detect, marker, files}} <- @patches do
+        for file <- files,
+            File.exists?(Path.join(deps_src, file)),
+            do: File.cp!(Path.join(deps_src, file), Path.join(src, file))
 
-        if File.read!(path) =~ marker do
+        if File.read!(Path.join(src, detect)) =~ marker do
           patch = Path.expand("../../patches/#{patch}", __DIR__)
           {_out, 0} = System.cmd("patch", ["--batch", "-R", "-p1", "-d", tmp_dir, "-i", patch])
         end
@@ -261,6 +267,7 @@ defmodule RsolvHost.ReleaseTest do
     test "when the sources are Burrito 1.6.0's, patches the launcher to scrub the VM's environment and the wrapper to install atomically",
          %{tmp_dir: tmp_dir} do
       context = burrito_copy(tmp_dir)
+      refute File.exists?(Path.join(tmp_dir, "src/rsolvhost.zig"))
 
       assert Release.PatchLauncher.execute(context) == context
 
@@ -293,6 +300,18 @@ defmodule RsolvHost.ReleaseTest do
 
         assert File.read!(path) == "pub fn main() void {}\n"
       end
+    end
+
+    test "when an rsolvhost.zig that isn't the patch's is already there, raises and leaves it",
+         %{tmp_dir: tmp_dir} do
+      context = burrito_copy(tmp_dir)
+      path = Path.join(tmp_dir, "src/rsolvhost.zig")
+      File.write!(path, "pub fn sweep() void {}\n")
+
+      assert_raise Mix.Error, ~r/rsolvhost\.zig/, fn -> Release.PatchLauncher.execute(context) end
+
+      assert File.read!(path) == "pub fn sweep() void {}\n"
+      assert src_sha256(tmp_dir, "wrapper.zig") != @patched["wrapper.zig"]
     end
   end
 end

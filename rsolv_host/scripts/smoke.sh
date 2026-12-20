@@ -88,8 +88,11 @@ grep -q "::error title=RSOLV configuration::Set RSOLV_HOST_INSTALL_DIR" "$work/o
 ok "install dir outside RUNNER_TEMP: exit 2, refused before anything was extracted"
 #    The check is on real paths: a symlink in $RUNNER_TEMP to a directory outside
 #    it is refused, as the install dir and as a component of it.
+#    So is a .burrito, or the release's directory in it, that is a symlink out.
 outside=$(mktemp -d); ln -s "$outside" "$RUNNER_TEMP/link"
-for dir in "$RUNNER_TEMP/link" "$RUNNER_TEMP/link/sub"; do
+mkdir -p "$RUNNER_TEMP/b" "$RUNNER_TEMP/c/.burrito"; ln -s "$outside" "$RUNNER_TEMP/b/.burrito"
+ln -s "$outside" "$RUNNER_TEMP/c/.burrito/$(basename "$erts_root")"
+for dir in "$RUNNER_TEMP/link" "$RUNNER_TEMP/link/sub" "$RUNNER_TEMP/b" "$RUNNER_TEMP/c"; do
   rc=$(run "$dir" version); left=$(find "$outside" -mindepth 1 -print -quit)
   [ "$rc" = 2 ] && [ -z "$left" ] || fail "install dir $dir (a symlink out of RUNNER_TEMP): exit $rc, extracted: ${left:-nothing}"
 done
@@ -97,8 +100,8 @@ done
 mkdir "$RUNNER_TEMP/real"; ln -s "$RUNNER_TEMP/real" "$RUNNER_TEMP/alias"
 rc=$(run "$RUNNER_TEMP/alias" version); left=$(find "$RUNNER_TEMP/real" -mindepth 1 -print -quit)
 [ "$rc" = 2 ] && [ -z "$left" ] || fail "install dir that is a symlink: exit $rc, extracted: ${left:-nothing}"
-rm -rf "$outside" "$RUNNER_TEMP/link" "$RUNNER_TEMP/alias" "$RUNNER_TEMP/real"
-ok "install dir through a symlink (out of RUNNER_TEMP, or itself one): exit 2, nothing extracted"
+rm -rf "$outside" "$RUNNER_TEMP/link" "$RUNNER_TEMP/alias" "$RUNNER_TEMP/real" "$RUNNER_TEMP/b" "$RUNNER_TEMP/c"
+ok "install dir through a symlink (out of RUNNER_TEMP, itself one, or its .burrito or release dir one): exit 2, nothing extracted"
 
 # 4. selftest (offline, then online against the allowlisted names).
 [ "$(run "$install" selftest)" = 0 ] || { cat "$work/out"; fail "selftest"; }

@@ -41,7 +41,8 @@ defmodule RsolvHost.Release do
         launcher refuses `ERL_*FLAGS`, `ERL_LIBS` and `ERL_COMPILER_OPTIONS`
         (exit 2) and removes every `LD_*` variable and `EMU` before it starts
         `erlexec`.
-      * `patches/burrito-atomic-install.patch` (`src/wrapper.zig`): refuses an
+      * `patches/burrito-atomic-install.patch` (`src/wrapper.zig`, and the new
+        `src/rsolvhost.zig` with its primitives and unit tests): refuses an
         install dir outside `$RUNNER_TEMP` (exit 2) before writing anything;
         the first run extracts into a private directory (random name, created
         exclusively, 0700) and renames it into place, so concurrent first runs
@@ -55,42 +56,70 @@ defmodule RsolvHost.Release do
 
     @behaviour Burrito.Builder.Step
 
-    # {source file, patch, Burrito 1.6.0's SHA-256, the patched SHA-256}
+    # {patch, [{source file, Burrito 1.6.0's SHA-256 (nil: no such file), the patched SHA-256}]}
     @patches [
-      {"erlang_launcher.zig", "burrito-launcher-env.patch",
-       "22ad426844e788dada6f8e4be250af1dba98e7c43363a71c461971bed5770f01",
-       "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"},
-      {"wrapper.zig", "burrito-atomic-install.patch",
-       "17b3b57de52c0c4f7c96405f1c216c5b69bee5635488e02353dbf4e025eb4b35",
-       "fd23b1a8ce9eac02e861d851f8411e43585f35e610fcb5dbaef9d46282411948"}
+      {"burrito-launcher-env.patch",
+       [
+         {"erlang_launcher.zig",
+          "22ad426844e788dada6f8e4be250af1dba98e7c43363a71c461971bed5770f01",
+          "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"}
+       ]},
+      {"burrito-atomic-install.patch",
+       [
+         {"wrapper.zig", "17b3b57de52c0c4f7c96405f1c216c5b69bee5635488e02353dbf4e025eb4b35",
+          "fe185a45878130319ec70e4a092c4d75831955b3875b20615e4ea1c9829dfa52"},
+         {"rsolvhost.zig", nil,
+          "b306a41e6b763ce3751056524139842e95e6980dc41d82131a3116244547a703"}
+       ]}
     ]
     @patch_dir Path.expand("../../patches", __DIR__)
-    for {_file, patch, _upstream, _patched} <- @patches,
-        do: @external_resource(Path.join(@patch_dir, patch))
+    for {patch, _files} <- @patches, do: @external_resource(Path.join(@patch_dir, patch))
 
     @impl true
     @doc "Patches Burrito's `self_dir`; raises `Mix.Error` unless every file ends patched."
     @spec execute(Burrito.Builder.Context.t()) :: Burrito.Builder.Context.t()
     def execute(%Burrito.Builder.Context{self_dir: dir} = context) do
-      for {file, patch, upstream, patched} <- @patches do
-        path = Path.join([dir, "src", file])
-
-        case RsolvHost.Release.sha256_file(path) do
-          ^patched -> :ok
-          ^upstream -> patch(dir, path, Path.join(@patch_dir, patch), patched)
-          _other -> Mix.raise("#{path} is not Burrito 1.6.0's #{file}; refusing to patch it")
+      for {patch, files} <- @patches do
+        case states(dir, files) do
+          {:patched, _path} -> :ok
+          {:upstream, _path} -> patch(dir, Path.join(@patch_dir, patch), files)
+          {:other, path} -> Mix.raise("#{path} is not Burrito 1.6.0's; refusing to patch it")
         end
       end
 
       context
     end
 
-    defp patch(dir, path, patch, patched) do
+    # :patched or :upstream when every file is, else the first file that's neither.
+    defp states(dir, files) do
+      files
+      |> Enum.map(fn {file, upstream, patched} ->
+        path = Path.join([dir, "src", file])
+        {state(path, upstream, patched), path}
+      end)
+      |> Enum.reduce(fn
+        {same, _path}, {same, first} -> {same, first}
+        {:other, path}, _acc -> {:other, path}
+        _mixed, {:other, path} -> {:other, path}
+        {_state, path}, _acc -> {:other, path}
+      end)
+    end
+
+    defp state(path, upstream, patched) do
+      case File.exists?(path) and RsolvHost.Release.sha256_file(path) do
+        ^patched -> :patched
+        false when is_nil(upstream) -> :upstream
+        ^upstream when is_binary(upstream) -> :upstream
+        _other -> :other
+      end
+    end
+
+    defp patch(dir, patch, files) do
       {out, status} =
         System.cmd("patch", ["--batch", "--forward", "-p1", "-d", dir, "-i", patch])
 
-      unless status == 0 and RsolvHost.Release.sha256_file(path) == patched,
-        do: Mix.raise("patching #{path} failed: #{out}")
+      unless status == 0 and match?({:patched, _path}, states(dir, files)),
+        do: Mix.raise("patching #{dir} with #{Path.basename(patch)} failed: #{out}")
     end
   end
 

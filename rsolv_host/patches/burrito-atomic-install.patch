@@ -1,26 +1,44 @@
 --- a/src/wrapper.zig
 +++ b/src/wrapper.zig
-@@ -45,6 +45,9 @@
+@@ -21,6 +21,9 @@
+ 
+ const plugin = @import("burrito_plugin");
+ 
++// rsolv-host patch: the install's primitives and threat model.
++const rsolvhost = @import("rsolvhost.zig");
++
+ const metadata = @import("metadata.zig");
+ const MetaStruct = metadata.MetaStruct;
+ 
+@@ -45,6 +48,9 @@
  
      const environ = init.minimal.environ;
  
 +    // rsolv-host patch: refuse an install dir outside $RUNNER_TEMP before anything is written.
-+    try rsolvhostInstallDirCheck(init.io, arena, environ);
++    try rsolvhost.installDirCheck(io, arena, environ);
 +
      // If on linux, maybe install the musl libc runtime file for our pre-compiled Erlang
      if (comptime IS_LINUX) try maybe_install_musl_runtime(io);
  
-@@ -70,6 +73,9 @@
+@@ -55,6 +61,7 @@
+ 
+     const meta = metadata.parse(arena, RELEASE_METADATA_JSON).?;
+     const install_dir = try get_install_dir(io, environ, arena, &meta);
++    rsolvhost.notSymlink(arena, install_dir); // rsolv-host patch
+     const metadata_path = try std.fs.path.join(arena, &.{ install_dir, "_metadata.json" });
+ 
+     // Check for maintenance commands
+@@ -70,6 +77,9 @@
      // Ensure the destination directory is created
      try Io.Dir.cwd().createDirPath(io, install_dir);
  
 +    // rsolv-host patch: remove what first runs killed mid-extraction left behind.
-+    rsolvhostSweep(io, arena, install_dir);
++    rsolvhost.sweep(io, arena, install_dir, null);
 +
      // If the metadata file exists, don't install again
      var needs_install: bool = false;
      Io.Dir.cwd().access(io, metadata_path, .{}) catch |err| {
-@@ -96,7 +102,7 @@
+@@ -96,7 +106,7 @@
              try Io.Dir.cwd().createDirPath(io, install_dir);
          }
  
@@ -29,30 +47,31 @@
      } else {
          log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
      }
-@@ -244,3 +250,166 @@
+@@ -244,3 +254,64 @@
          log.debug("Wrote musl runtime file: {s}", .{build_options.MUSL_RUNTIME_PATH});
      }
  }
 +
-+// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch).
++// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch; the
++// threat model is in rsolvhost.zig).
 +//
 +// Burrito extracts in place, truncating and rewriting every file, with
 +// _metadata.json written last as the only mark of a finished install. So
 +// concurrent first runs rewrite files under a VM another run has already
 +// started: an io_lib.beam read while it's empty hangs that VM at boot, and a
 +// beam.smp being executed makes the rewriting run fail (FileBusy). Instead,
-+// each first run extracts into a private directory beside the install root,
-+// `<root>.partial-<random>` (created exclusively, 0700, never an existing
-+// name or a symlink), and renames it over the empty install_dir. Once another
-+// run's rename has landed, the rename fails with DirNotEmpty and this run uses
-+// that complete install.
++// each first run extracts into a private directory beside the install root
++// (rsolvhost.privateDir) and renames it over the empty install_dir. Once
++// another run's rename has landed, the rename fails with DirNotEmpty and this
++// run uses that complete install.
 +//
 +// The install root's parent directory is the lock (flock: local file systems
 +// only): every first run holds it shared while it extracts and renames. With it
 +// held exclusively (no first run in progress), a run removes the private
-+// directories, its own user's, that killed runs left behind, and replaces an
-+// install that has no _metadata.json (corrupt: a finished install always has
-+// one) with an extraction it makes under that exclusive lock.
++// directories, its own user's, that killed runs left behind (rsolvhost.sweep),
++// and replaces an install that has no _metadata.json (corrupt: a finished
++// install always has one) with an extraction it makes under that exclusive
++// lock, exchanged into place in one step (rsolvhost.replace).
 +//
 +// A warm run launches only after it finds _metadata.json (main, above), and a
 +// replacement happens only when _metadata.json is missing, checked again under
@@ -61,82 +80,127 @@
 +// stay readable once deleted, and the paths it opens next lead to the identical
 +// replacement, so the replaced tree is deleted at once rather than left for a
 +// sweep.
-+
-+const rsolvhost_partial = ".partial-";
-+
 +fn rsolvhostInstall(io: Io, arena: std.mem.Allocator, install_dir: []const u8, metadata_path: []const u8) !void {
 +    const base = std.fs.path.dirname(install_dir).?;
-+    const lock = try rsolvhostLock(io, base);
++    const lock = try rsolvhost.lock(io, base);
 +    var locked = true;
 +    defer if (locked) lock.close(io);
 +    try lock.lock(io, .shared);
 +
-+    const private = try rsolvhostPrivateDir(io, arena, base);
++    const private = try rsolvhost.privateDir(io, arena, base);
 +    defer Io.Dir.cwd().deleteTree(io, private) catch {};
-+    const private_metadata = try std.fs.path.join(arena, &.{ private, "_metadata.json" });
-+    try do_payload_install(io, arena, private, private_metadata);
++    try do_payload_install(io, arena, private, try std.fs.path.join(arena, &.{ private, "_metadata.json" }));
 +
 +    Io.Dir.cwd().rename(private, Io.Dir.cwd(), install_dir, io) catch |err| switch (err) {
 +        error.DirNotEmpty => {
-+            if (rsolvhostExists(io, metadata_path)) return; // another run installed first
++            if (rsolvhost.exists(io, metadata_path)) return; // another run installed first
 +            // Corrupt. Replace it with nobody else installing; recheck, since a
 +            // run may have replaced it while this one waited. With no lock held
 +            // between the two, a sweep may have removed `private`, so the
 +            // replacement is extracted again under the exclusive lock.
 +            lock.close(io);
 +            locked = false;
-+            const exclusive = try rsolvhostLock(io, base);
++            const exclusive = try rsolvhost.lock(io, base);
 +            defer exclusive.close(io);
 +            try exclusive.lock(io, .exclusive);
-+            if (rsolvhostExists(io, metadata_path)) return;
-+            const fresh = try rsolvhostPrivateDir(io, arena, base);
++            if (rsolvhost.exists(io, metadata_path)) return;
++            const fresh = try rsolvhost.privateDir(io, arena, base);
 +            defer Io.Dir.cwd().deleteTree(io, fresh) catch {};
 +            try do_payload_install(io, arena, fresh, try std.fs.path.join(arena, &.{ fresh, "_metadata.json" }));
-+            const corrupt = try rsolvhostPrivateDir(io, arena, base);
-+            defer Io.Dir.cwd().deleteTree(io, corrupt) catch {};
-+            try Io.Dir.cwd().rename(install_dir, Io.Dir.cwd(), corrupt, io);
-+            try Io.Dir.cwd().rename(fresh, Io.Dir.cwd(), install_dir, io);
++            try rsolvhost.replace(io, arena, fresh, install_dir);
 +        },
 +        else => return err,
 +    };
 +}
+--- /dev/null
++++ b/src/rsolvhost.zig
+@@ -0,0 +1,310 @@
++// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch): the
++// install's file-system primitives, called from wrapper.zig. `zig test` runs
++// the tests at the end; a build compiles none of them.
++//
++// Threat model. $RUNNER_TEMP belongs to the job's runner user: anyone who can
++// write inside it, or bind-mount over it (root), already controls the job. So
++// a path component swapped between a check and its use, or a bind mount, is
++// out of scope; these checks stop accidents and misconfiguration, not a
++// hostile co-tenant. Defended: other local users (private directories are
++// 0700, created exclusively, and only this user's are ever removed), stale
++// state (directories killed runs left), corrupt state (an install with no
++// _metadata.json), and an install location that leads out of $RUNNER_TEMP
++// through a symlink.
 +
-+fn rsolvhostExists(io: Io, path: []const u8) bool {
++const std = @import("std");
++const Io = std.Io;
++const linux = std.os.linux;
++
++pub const partial = ".partial-";
++
++pub fn exists(io: Io, path: []const u8) bool {
 +    Io.Dir.cwd().access(io, path, .{}) catch return false;
 +    return true;
 +}
 +
-+fn rsolvhostLock(io: Io, base: []const u8) !Io.File {
++/// The lock for installs under `base` (`<install dir>/.burrito`): its parent
++/// directory, for flock (local file systems only).
++pub fn lock(io: Io, base: []const u8) !Io.File {
 +    return Io.Dir.cwd().openFile(io, std.fs.path.dirname(base).?, .{ .allow_directory = true });
 +}
 +
-+// A new directory `<base>.partial-<16 random bytes, hex>`, mode 0700. mkdir
-+// fails on any existing name (a symlink included) rather than reuse it.
-+fn rsolvhostPrivateDir(io: Io, arena: std.mem.Allocator, base: []const u8) ![]const u8 {
++/// A new directory `<base>.partial-<16 random bytes, hex>`, mode 0700. mkdir
++/// fails on any existing name (a symlink included) rather than reuse it.
++pub fn privateDir(io: Io, arena: std.mem.Allocator, base: []const u8) ![]const u8 {
 +    var bytes: [16]u8 = undefined;
 +    try io.randomSecure(&bytes);
-+    const private = try std.fmt.allocPrint(arena, "{s}" ++ rsolvhost_partial ++ "{x}", .{ base, bytes });
++    const private = try std.fmt.allocPrint(arena, "{s}" ++ partial ++ "{x}", .{ base, bytes });
 +    try Io.Dir.cwd().createDir(io, private, Io.File.Permissions.fromMode(0o700));
 +    return private;
 +}
 +
-+// With no first run in progress, removes the `<base>.partial-*` directories
-+// (never symlinks) this user owns. Best effort: a run never fails over it.
-+// Everything is relative to the one open handle on the parent: statx doesn't
-+// follow the entry, and deleteTree unlinks a symlink found in its place (it
-+// opens directories without following), so a swapped name can't redirect it.
-+// It runs before this run makes a private directory, and a rebuild holds the
-+// lock exclusively, so it never meets this run's own.
-+fn rsolvhostSweep(io: Io, arena: std.mem.Allocator, install_dir: []const u8) void {
-+    const linux = std.os.linux;
++/// Puts the complete tree `fresh` at `install_dir` in place of what is there,
++/// then removes the old tree. renameat2(RENAME_EXCHANGE) swaps the two in one
++/// step, so `install_dir` never stops existing. Only where the file system
++/// can't exchange (EINVAL; ENOSYS before Linux 3.15) it falls back to moving
++/// the old tree aside and `fresh` in: two renames, between which
++/// `install_dir` is briefly missing.
++pub fn replace(io: Io, arena: std.mem.Allocator, fresh: []const u8, install_dir: []const u8) !void {
++    const from = try arena.dupeZ(u8, fresh);
++    const to = try arena.dupeZ(u8, install_dir);
++    switch (linux.errno(linux.renameat2(linux.AT.FDCWD, from, linux.AT.FDCWD, to, .{ .EXCHANGE = true }))) {
++        .SUCCESS => {},
++        .INVAL, .NOSYS => {
++            const old = try privateDir(io, arena, std.fs.path.dirname(fresh).?);
++            try Io.Dir.cwd().rename(install_dir, Io.Dir.cwd(), old, io);
++            try Io.Dir.cwd().rename(fresh, Io.Dir.cwd(), install_dir, io);
++            remove(io, Io.Dir.cwd(), old);
++            return;
++        },
++        else => |e| {
++            std.log.warn("rsolv-host: can't replace {s}: {t}", .{ install_dir, e });
++            return error.ReplaceFailed;
++        },
++    }
++    remove(io, Io.Dir.cwd(), fresh); // now the old tree
++}
++
++/// With no first run in progress, removes the `<base>.partial-*` directories
++/// (never symlinks) this user owns, where `base` is install_dir's parent.
++/// Best effort: what it can't remove is logged, never a failed run. Each entry
++/// is checked (statx, no follow) and removed relative to the one open handle
++/// on the parent; Dir.deleteTree unlinks a symlink found in an entry's place
++/// and opens directories without following, so a name swapped for a symlink
++/// between the two can't redirect the removal (tested below). It runs before
++/// this run makes a private directory, and a rebuild holds the lock
++/// exclusively, so it never meets this run's own. `between` runs between an
++/// entry's check and its removal (tests).
++pub fn sweep(io: Io, arena: std.mem.Allocator, install_dir: []const u8, between: ?*const fn () void) void {
 +    const base = std.fs.path.dirname(install_dir).?;
-+    const lock = rsolvhostLock(io, base) catch return;
-+    defer lock.close(io);
-+    if (!(lock.tryLock(io, .exclusive) catch return)) return;
++    const held = lock(io, base) catch return;
++    defer held.close(io);
++    if (!(held.tryLock(io, .exclusive) catch return)) return;
 +
 +    const parent = Io.Dir.cwd().openDir(io, std.fs.path.dirname(base).?, .{ .iterate = true }) catch return;
 +    defer parent.close(io);
-+    const prefix = std.fmt.allocPrint(arena, "{s}" ++ rsolvhost_partial, .{std.fs.path.basename(base)}) catch return;
++    const prefix = std.fmt.allocPrint(arena, "{s}" ++ partial, .{std.fs.path.basename(base)}) catch return;
 +    var it = parent.iterate();
 +    while (it.next(io) catch return) |entry| {
 +        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
@@ -145,37 +209,57 @@
 +        const rc = linux.statx(parent.handle, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .UID = true }, &st);
 +        if (linux.errno(rc) != .SUCCESS) continue;
 +        if (!linux.S.ISDIR(st.mode) or st.uid != linux.geteuid()) continue;
-+        parent.deleteTree(io, entry.name) catch {};
++        if (between) |hook| hook();
++        remove(io, parent, name);
 +    }
 +}
 +
-+// The host's preflight, before anything is extracted: RSOLV_HOST_INSTALL_DIR
-+// must be absolute and normalized (no `.`, `..` or trailing `/`), not itself a
-+// symlink, and, with every symlink in it and in $RUNNER_TEMP resolved, strictly
-+// inside $RUNNER_TEMP. Refuses (exit 2, the configuration code) otherwise.
-+fn rsolvhostInstallDirCheck(io: Io, arena: std.mem.Allocator, environ: std.process.Environ) !void {
++fn remove(io: Io, dir: Io.Dir, name: []const u8) void {
++    dir.deleteTree(io, name) catch |err| std.log.warn("rsolv-host: can't remove {s}: {t}", .{ name, err });
++}
++
++/// The host's preflight, before anything is extracted: RSOLV_HOST_INSTALL_DIR
++/// must be absolute and normalized (no `.`, `..` or trailing `/`), and, with
++/// every symlink in it and in $RUNNER_TEMP resolved, strictly inside
++/// $RUNNER_TEMP; neither it nor its `.burrito` may be a symlink. Refuses (exit
++/// 2, the configuration code) otherwise.
++pub fn installDirCheck(io: Io, arena: std.mem.Allocator, environ: std.process.Environ) !void {
 +    var env = try std.process.Environ.createMap(environ, arena);
 +    defer env.deinit();
 +    const temp = env.get("RUNNER_TEMP") orelse "";
 +    const dir = env.get("RSOLV_HOST_INSTALL_DIR") orelse "";
-+    if (rsolvhostInside(io, arena, dir, temp) catch false) return;
++    if (inside(io, arena, dir, temp) catch false) return;
++    refuse();
++}
++
++/// Refuses (exit 2) unless `path` is missing or not a symlink.
++pub fn notSymlink(arena: std.mem.Allocator, path: []const u8) void {
++    if (!(isSymlink(arena, path) catch true)) return;
++    refuse();
++}
++
++fn refuse() noreturn {
 +    const message = "::error title=RSOLV configuration::Set RSOLV_HOST_INSTALL_DIR so rsolv-host installs under $RUNNER_TEMP. Call RSOLV through its reusable workflows.\n";
 +    _ = std.c.write(1, message.ptr, message.len);
 +    std.process.exit(2);
 +}
 +
-+fn rsolvhostInside(io: Io, arena: std.mem.Allocator, dir: []const u8, temp: []const u8) !bool {
-+    const linux = std.os.linux;
++// Whether `path` is a symlink; false when it doesn't exist.
++fn isSymlink(arena: std.mem.Allocator, path: []const u8) !bool {
++    var st: linux.Statx = undefined;
++    const rc = linux.statx(linux.AT.FDCWD, try arena.dupeZ(u8, path), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st);
++    return switch (linux.errno(rc)) {
++        .SUCCESS => linux.S.ISLNK(st.mode),
++        .NOENT => false,
++        else => error.Unexpected,
++    };
++}
++
++pub fn inside(io: Io, arena: std.mem.Allocator, dir: []const u8, temp: []const u8) !bool {
 +    if (!std.fs.path.isAbsolute(dir) or !std.fs.path.isAbsolute(temp)) return false;
 +    if (!std.mem.eql(u8, try std.fs.path.resolve(arena, &.{dir}), dir)) return false;
-+
-+    var st: linux.Statx = undefined;
-+    const rc = linux.statx(linux.AT.FDCWD, try arena.dupeZ(u8, dir), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st);
-+    switch (linux.errno(rc)) {
-+        .SUCCESS => if (linux.S.ISLNK(st.mode)) return false,
-+        .NOENT => {},
-+        else => return false,
-+    }
++    if (try isSymlink(arena, dir)) return false;
++    if (try isSymlink(arena, try std.fs.path.join(arena, &.{ dir, ".burrito" }))) return false;
 +
 +    const root = try Io.Dir.cwd().realPathFileAlloc(io, temp, arena);
 +    // The real path of the deepest part of `dir` that exists, then the rest.
@@ -195,4 +279,149 @@
 +    };
 +    if (std.mem.eql(u8, root, "/")) return real.len > 1;
 +    return real.len > root.len + 1 and std.mem.startsWith(u8, real, root) and real[root.len] == '/';
++}
++
++// Tests (`zig test src/rsolvhost.zig`).
++
++const testing = std.testing;
++
++const Scratch = struct {
++    tmp: testing.TmpDir,
++    arena: std.heap.ArenaAllocator,
++    root: []const u8,
++
++    fn init() !Scratch {
++        var s: Scratch = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator), .root = undefined };
++        s.root = try s.tmp.dir.realPathFileAlloc(testing.io, ".", s.arena.allocator());
++        return s;
++    }
++
++    fn deinit(s: *Scratch) void {
++        s.tmp.cleanup();
++        s.arena.deinit();
++    }
++
++    fn path(s: *Scratch, sub: []const u8) []const u8 {
++        return std.fs.path.join(s.arena.allocator(), &.{ s.root, sub }) catch unreachable;
++    }
++
++    fn file(s: *Scratch, sub: []const u8, data: []const u8) !void {
++        if (std.fs.path.dirname(sub)) |d| try s.tmp.dir.createDirPath(testing.io, d);
++        try s.tmp.dir.writeFile(testing.io, .{ .sub_path = sub, .data = data });
++    }
++
++    fn has(s: *Scratch, sub: []const u8) bool {
++        _ = s.tmp.dir.statFile(testing.io, sub, .{ .follow_symlinks = false }) catch return false;
++        return true;
++    }
++};
++
++var swap_scratch: *Scratch = undefined;
++
++// What a hostile swap does between the sweep's check and its removal: the
++// checked directory moves away and a symlink to `outside` takes its name.
++fn swapForSymlink() void {
++    const d = swap_scratch.tmp.dir;
++    d.rename("i/.burrito.partial-x", d, "moved", testing.io) catch unreachable;
++    d.symLink(testing.io, swap_scratch.path("outside"), "i/.burrito.partial-x", .{ .is_directory = true }) catch unreachable;
++}
++
++test "sweep: an entry swapped for a symlink after its check leaves the symlink's target whole" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    try s.file("outside/keep", "k");
++    try s.file("outside/sub/keep", "k");
++    try s.file("i/.burrito.partial-x/f", "x");
++    swap_scratch = &s;
++
++    sweep(testing.io, s.arena.allocator(), s.path("i/.burrito/app"), swapForSymlink);
++
++    try testing.expect(s.has("outside/keep"));
++    try testing.expect(s.has("outside/sub/keep"));
++    try testing.expect(s.has("moved/f"));
++}
++
++test "sweep: removes this user's partial directories, and nothing else" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    try s.file("i/.burrito.partial-a/f", "x");
++    try s.file("i/.burrito.partial-b/d/f", "x");
++    try s.file("i/.burrito/app/f", "x");
++    try s.file("i/other.partial-c/f", "x");
++    try s.file("outside/keep", "k");
++    try s.tmp.dir.symLink(testing.io, s.path("outside"), "i/.burrito.partial-link", .{ .is_directory = true });
++
++    sweep(testing.io, s.arena.allocator(), s.path("i/.burrito/app"), null);
++
++    try testing.expect(!s.has("i/.burrito.partial-a"));
++    try testing.expect(!s.has("i/.burrito.partial-b"));
++    try testing.expect(s.has("i/.burrito/app/f"));
++    try testing.expect(s.has("i/other.partial-c/f"));
++    try testing.expect(s.has("i/.burrito.partial-link"));
++    try testing.expect(s.has("outside/keep"));
++}
++
++test "sweep: does nothing while a first run holds the lock" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    try s.file("i/.burrito.partial-a/f", "x");
++    const held = try lock(testing.io, s.path("i/.burrito"));
++    defer held.close(testing.io);
++    try held.lock(testing.io, .shared);
++
++    sweep(testing.io, s.arena.allocator(), s.path("i/.burrito/app"), null);
++
++    try testing.expect(s.has("i/.burrito.partial-a/f"));
++}
++
++test "replace: the fresh tree takes install_dir's place, and the old one is gone" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    try s.file("i/.burrito/app/old", "o");
++    try s.file("i/.burrito.partial-f/new", "n");
++
++    try replace(testing.io, s.arena.allocator(), s.path("i/.burrito.partial-f"), s.path("i/.burrito/app"));
++
++    try testing.expect(s.has("i/.burrito/app/new"));
++    try testing.expect(!s.has("i/.burrito/app/old"));
++    try testing.expect(!s.has("i/.burrito.partial-f"));
++}
++
++test "privateDir: a new 0700 directory with a random name each time" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    try s.tmp.dir.createDirPath(testing.io, "i");
++    const a = try privateDir(testing.io, s.arena.allocator(), s.path("i/.burrito"));
++    const b = try privateDir(testing.io, s.arena.allocator(), s.path("i/.burrito"));
++    try testing.expect(!std.mem.eql(u8, a, b));
++    const st = try Io.Dir.cwd().statFile(testing.io, a, .{});
++    try testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
++}
++
++test "inside: real paths, and no symlinked install dir or .burrito" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    const a = s.arena.allocator();
++    const io = testing.io;
++    try s.tmp.dir.createDirPath(io, "rt/real");
++    try s.tmp.dir.createDirPath(io, "outside/x");
++    try s.tmp.dir.createDirPath(io, "rt/b");
++    try s.tmp.dir.createDirPath(io, "rt/c/.burrito");
++    try s.tmp.dir.symLink(io, s.path("outside"), "rt/link", .{ .is_directory = true });
++    try s.tmp.dir.symLink(io, s.path("rt/real"), "rt/alias", .{ .is_directory = true });
++    try s.tmp.dir.symLink(io, s.path("outside"), "rt/b/.burrito", .{ .is_directory = true });
++    const rt = s.path("rt");
++
++    try testing.expect(try inside(io, a, s.path("rt/new"), rt));
++    try testing.expect(try inside(io, a, s.path("rt/new/deeper"), rt));
++    try testing.expect(try inside(io, a, s.path("rt/real"), rt));
++    try testing.expect(try inside(io, a, s.path("rt/c"), rt));
++    try testing.expect(!try inside(io, a, rt, rt));
++    try testing.expect(!try inside(io, a, s.path("outside/x"), rt));
++    try testing.expect(!try inside(io, a, s.path("rt/link"), rt));
++    try testing.expect(!try inside(io, a, s.path("rt/link/sub"), rt));
++    try testing.expect(!try inside(io, a, s.path("rt/alias"), rt));
++    try testing.expect(!try inside(io, a, s.path("rt/b"), rt));
++    try testing.expect(!try inside(io, a, s.path("rt/../outside"), rt));
++    try testing.expect(!try inside(io, a, "relative", rt));
 +}

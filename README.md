@@ -155,7 +155,7 @@ add VM flags, load a library into the VM or pick another emulator. `scripts/smok
 each of these against the real binary. Its wrapper is patched too
 (`rsolv_host/patches/burrito-atomic-install.patch`): it refuses an install directory outside
 `$RUNNER_TEMP` (exit 2) before it writes anything, comparing real paths, and refuses an
-install directory that is itself a symlink. The first run extracts into a private directory
+install directory, or a `.burrito` or release directory in it, that is a symlink. The first run extracts into a private directory
 (random name, created exclusively, mode 0700) and renames it into place, so concurrent first
 runs all start and none rewrites a file another run's VM is reading. A run also removes the
 private directories that killed first runs left behind, and rebuilds an install that has no
@@ -163,7 +163,18 @@ private directories that killed first runs left behind, and rebuilds an install 
 it shared, cleanup and rebuilds exclusively. `flock` is reliable on local file systems only,
 not NFS or CIFS, so the install directory belongs on local disk (`$RUNNER_TEMP` is). A steady
 stream of first runs holding it shared can postpone a rebuild indefinitely; cleanup never
-waits (it skips when the lock is taken).
+waits (it skips when the lock is taken). A rebuild swaps the new tree in with
+`renameat2(RENAME_EXCHANGE)`, so the install directory never disappears (two renames only on a
+file system that can't exchange). The primitives and their unit tests are in the patch's
+`src/rsolvhost.zig` (`zig test`, run in CI's package job).
+
+The threat model: `$RUNNER_TEMP` belongs to the job's runner user, and anyone who can write
+inside it, or bind-mount over it (root), already controls the job. So a path component swapped
+between a check and its use, or a bind mount, is out of scope; these checks stop accidents and
+misconfiguration, not a hostile co-tenant. What they defend against: other local users (private
+directories are 0700 and created exclusively, and only this user's are ever removed), stale
+state left by killed runs, a corrupt install, and an install location that leads out of
+`$RUNNER_TEMP` through a symlink.
 
 ```bash
 cd rsolv_host
