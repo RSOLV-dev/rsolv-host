@@ -231,7 +231,7 @@ defmodule RsolvHost.ReleaseTest do
     @patched %{
       "erlang_launcher.zig" => "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070",
       "wrapper.zig" => "fe185a45878130319ec70e4a092c4d75831955b3875b20615e4ea1c9829dfa52",
-      "rsolvhost.zig" => "b306a41e6b763ce3751056524139842e95e6980dc41d82131a3116244547a703"
+      "rsolvhost.zig" => "0f7136db3061690be151854577bb909afad783518a0084e9cb955a142bade8db"
     }
     # patch => {the file it's detected by, its marker there, the files it touches}
     @patches %{

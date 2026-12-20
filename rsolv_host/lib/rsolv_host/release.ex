@@ -69,7 +69,7 @@ defmodule RsolvHost.Release do
          {"wrapper.zig", "17b3b57de52c0c4f7c96405f1c216c5b69bee5635488e02353dbf4e025eb4b35",
           "fe185a45878130319ec70e4a092c4d75831955b3875b20615e4ea1c9829dfa52"},
          {"rsolvhost.zig", nil,
-          "b306a41e6b763ce3751056524139842e95e6980dc41d82131a3116244547a703"}
+          "0f7136db3061690be151854577bb909afad783518a0084e9cb955a142bade8db"}
        ]}
     ]
     @patch_dir Path.expand("../../patches", __DIR__)

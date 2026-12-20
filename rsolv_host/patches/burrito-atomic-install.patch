@@ -114,7 +114,7 @@
 +}
 --- /dev/null
 +++ b/src/rsolvhost.zig
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,368 @@
 +// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch): the
 +// install's file-system primitives, called from wrapper.zig. `zig test` runs
 +// the tests at the end; a build compiles none of them.
@@ -163,13 +163,28 @@
 +/// the old tree aside and `fresh` in: two renames, between which
 +/// `install_dir` is briefly missing.
 +pub fn replace(io: Io, arena: std.mem.Allocator, fresh: []const u8, install_dir: []const u8) !void {
++    return replaceVia(io, arena, fresh, install_dir, exchange, null);
++}
++
++const Exchange = *const fn (from: [*:0]const u8, to: [*:0]const u8) linux.E;
++
++fn exchange(from: [*:0]const u8, to: [*:0]const u8) linux.E {
++    return linux.errno(linux.renameat2(linux.AT.FDCWD, from, linux.AT.FDCWD, to, .{ .EXCHANGE = true }));
++}
++
++// `swap` is renameat2(RENAME_EXCHANGE) but for tests; `between` runs between
++// the fallback's two renames (tests).
++fn replaceVia(io: Io, arena: std.mem.Allocator, fresh: []const u8, install_dir: []const u8, swap: Exchange, between: ?*const fn () void) !void {
 +    const from = try arena.dupeZ(u8, fresh);
 +    const to = try arena.dupeZ(u8, install_dir);
-+    switch (linux.errno(linux.renameat2(linux.AT.FDCWD, from, linux.AT.FDCWD, to, .{ .EXCHANGE = true }))) {
++    switch (swap(from, to)) {
 +        .SUCCESS => {},
 +        .INVAL, .NOSYS => {
-+            const old = try privateDir(io, arena, std.fs.path.dirname(fresh).?);
++            // Aside to a `.burrito.partial-*`, under the lock and in the
++            // sweep's reach, should this run die before it removes it.
++            const old = try privateDir(io, arena, std.fs.path.dirname(install_dir).?);
 +            try Io.Dir.cwd().rename(install_dir, Io.Dir.cwd(), old, io);
++            if (between) |hook| hook();
 +            try Io.Dir.cwd().rename(fresh, Io.Dir.cwd(), install_dir, io);
 +            remove(io, Io.Dir.cwd(), old);
 +            return;
@@ -382,6 +397,49 @@
 +
 +    try replace(testing.io, s.arena.allocator(), s.path("i/.burrito.partial-f"), s.path("i/.burrito/app"));
 +
++    try testing.expect(s.has("i/.burrito/app/new"));
++    try testing.expect(!s.has("i/.burrito/app/old"));
++    try testing.expect(!s.has("i/.burrito.partial-f"));
++}
++
++fn unsupported(_: [*:0]const u8, _: [*:0]const u8) linux.E {
++    return .INVAL;
++}
++
++var fallback_scratch: *Scratch = undefined;
++var fallback_aside_sweepable: bool = false;
++
++// Between the fallback's renames, as a run killed there would leave it: the
++// old tree must be a `.burrito.partial-*` the sweep removes.
++fn sweepBetweenRenames() void {
++    const s = fallback_scratch;
++    // The fresh tree is a `.burrito.partial-*` too; out of the way for the check.
++    s.tmp.dir.rename("i/.burrito.partial-f", s.tmp.dir, "fresh-held", testing.io) catch unreachable;
++    defer s.tmp.dir.rename("fresh-held", s.tmp.dir, "i/.burrito.partial-f", testing.io) catch unreachable;
++    sweep(testing.io, s.arena.allocator(), s.path("i/.burrito/app"), null);
++    var left = false; // anything named *.partial-* still here, in i/ or beside it
++    for ([_][]const u8{ ".", "i" }) |sub| {
++        var dir = s.tmp.dir.openDir(testing.io, sub, .{ .iterate = true }) catch unreachable;
++        defer dir.close(testing.io);
++        var it = dir.iterate();
++        while (it.next(testing.io) catch unreachable) |e| {
++            if (std.mem.indexOf(u8, e.name, partial) != null) left = true;
++        }
++    }
++    fallback_aside_sweepable = !left;
++}
++
++test "replace, where the file system can't exchange: two renames, the old tree in the sweep's reach between them" {
++    var s = try Scratch.init();
++    defer s.deinit();
++    try s.file("i/.burrito/app/old", "o");
++    try s.file("i/.burrito.partial-f/new", "n");
++    fallback_scratch = &s;
++    fallback_aside_sweepable = false;
++
++    try replaceVia(testing.io, s.arena.allocator(), s.path("i/.burrito.partial-f"), s.path("i/.burrito/app"), unsupported, sweepBetweenRenames);
++
++    try testing.expect(fallback_aside_sweepable);
 +    try testing.expect(s.has("i/.burrito/app/new"));
 +    try testing.expect(!s.has("i/.burrito/app/old"));
 +    try testing.expect(!s.has("i/.burrito.partial-f"));
