@@ -229,7 +229,7 @@ defmodule RsolvHost.G1ResourceTest do
       "G1_EOF",
       "psql -X -At -f /tmp/g1-fill.sql 2>&1",
       ~s[r=$(dd if=/dev/zero of=/tmp/rsolv-g1 bs=1M count=#{@test_tmp_mib} 2>&1 | awk '/bytes/ {print $1}'); echo "PROBE test:tmp-bytes ${r:-none}"],
-      ~s[perl -E 'my $x = ""; $x .= "x" x (64 * 1024 * 1024) for 1 .. 31; open my $f, ">", "/tmp/g1-alloc" or die; print $f length($x); close $f; sleep 900' < /dev/null > /dev/null 2>&1 &],
+      ~s[perl -E 'my $x = ""; $x .= "x" x (64 * 1024 * 1024) for 1 .. #{div(@test_alloc_mib, 64)}; open my $f, ">", "/tmp/g1-alloc" or die; print $f length($x); close $f; sleep 900' < /dev/null > /dev/null 2>&1 &],
       "for i in $(seq 120); do [ -s /tmp/g1-alloc ] && break; sleep 1; done",
       ~s[echo "PROBE test:alloc $(cat /tmp/g1-alloc 2>/dev/null || echo none)"],
       ~s[echo "PROBE g1:window-start $(date +%s%3N)"],
