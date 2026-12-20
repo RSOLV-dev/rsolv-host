@@ -154,6 +154,28 @@ defmodule RsolvHost.G1ResourceTest do
            ) == []
   end
 
+  describe "rise/2 (no Docker)" do
+    @describetag g1: false
+
+    test "a baseline counter that wasn't read is no rise, so G-C2 fails closed" do
+      window = [
+        %{test_anon: 3 * @mib, test_shmem: 2 * @mib},
+        %{test_anon: 4 * @mib, test_shmem: 2 * @mib}
+      ]
+
+      rise = rise(window, %{test_anon: nil, test_shmem: @mib})
+
+      assert rise.test_anon == nil
+      assert rise.test_shmem == @mib
+    end
+
+    test "a window sample that wasn't read is no rise either" do
+      rise = rise([%{test_anon: 3 * @mib}, %{test_anon: nil}], %{test_anon: @mib})
+
+      assert rise.test_anon == nil
+    end
+  end
+
   test "G1 c: every du within 10 s and each poll gap within 7 s while TEST writes 4 GiB direct and 200 000 files",
        context do
     docker = docker_ids()
@@ -373,13 +395,20 @@ defmodule RsolvHost.G1ResourceTest do
 
   # How far each load's counter rose from the baseline sample to the least
   # it held in the window.
-  defp rise([], _base), do: Map.new(requested(), fn {k, _n} -> {k, nil} end)
+  @doc false
+  def rise([], _base), do: Map.new(requested(), fn {k, _n} -> {k, nil} end)
 
-  defp rise(window, base),
+  def rise(window, base),
     do:
       Map.new(requested(), fn {k, _n} ->
-        {k, Enum.min(Enum.map(window, &(&1[k] || 0))) - (base[k] || 0)}
+        {k, rise_of(Enum.map(window, & &1[k]), base[k])}
       end)
+
+  # Any counter not read (nil), in the baseline or the window, is no rise.
+  defp rise_of(held, base) do
+    if is_integer(base) and Enum.all?(held, &is_integer/1),
+      do: Enum.min(held) - base
+  end
 
   defp peaks(window), do: Map.new([:test, :sidecar], fn k -> {k, extreme(window, k, :max)} end)
   defp mins(window), do: Map.new([:test, :sidecar], fn k -> {k, extreme(window, k, :min)} end)
