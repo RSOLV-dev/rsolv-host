@@ -417,6 +417,38 @@ defmodule RsolvHost.Sidecar do
     end
   end
 
+  @doc """
+  Blocks until each sidecar has stopped (`docker wait`), for at most
+  `bound_ms` in all and never past `deadline` (a monotonic millisecond time):
+  each wait gets `min(start + bound_ms, deadline) - now`, the first from the
+  same reading as `start` (`clock`, injectable for tests). A deadline already
+  reached waits not at all. A stop, or a wait that runs out (the sidecar
+  still running), is `:ok`: `after_exec/1` then reads what happened. A wait
+  Docker can't answer leaves the state unknown, so it is the sandbox's error.
+  """
+  @spec await_exit(module(), [String.t()], pos_integer(), integer(), (-> integer())) ::
+          :ok | {:error, {:sandbox, :inspect}}
+  def await_exit(exec, ids, bound_ms, deadline, clock \\ &now/0) do
+    start = clock.()
+    until = min(start + bound_ms, deadline)
+
+    ids
+    |> Enum.with_index()
+    |> Enum.reduce_while(:ok, fn {id, i}, :ok ->
+      now = if i == 0, do: start, else: clock.()
+      wait(exec, id, until - now)
+    end)
+  end
+
+  defp wait(exec, id, left) when left > 0,
+    do: exec.run("docker", ["wait", id], timeout_ms: left) |> waited()
+
+  defp wait(_exec, _id, _none_left), do: {:halt, :ok}
+
+  defp waited({:ok, %{status: 0}}), do: {:cont, :ok}
+  defp waited({:error, :timeout}), do: {:cont, :ok}
+  defp waited(_unanswered), do: {:halt, {:error, {:sandbox, :inspect}}}
+
   defp oom_kills(exec, test, read) do
     with {:ok, [pid]} when pid > 0 <- state(exec, test, "{{.State.Pid}}", [:count]),
          {:ok, "0::" <> cgroup} <- read.("/proc/#{pid}/cgroup"),

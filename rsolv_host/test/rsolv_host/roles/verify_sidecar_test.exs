@@ -363,6 +363,13 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
   defp index(calls, fun), do: Enum.find_index(calls, fun)
 
   # Whether `side`'s TEST exec of `stage` (:test_prepare or :test) has already run.
+  defp waited?(side),
+    do:
+      Enum.member?(
+        FakeExec.calls() |> Enum.map(&Tuple.delete_at(&1, 2)),
+        {"docker", ["wait", sidecar_id(side)]}
+      )
+
   defp after_exec?(stage, side) do
     Enum.any?(FakeExec.calls(), fn call ->
       in_test?(call, side) and
@@ -609,6 +616,81 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
 
       assert run_verify(context, plan) == {:error, {:test, :oom_killed}}
       assert posted_body("verification")["error"] == "sandbox_died_red"
+    end
+
+    # H8a: `pg_ctl stop -m immediate` kills the backend, so the test fails at
+    # once, while the postmaster (the sidecar's PID 1) is still exiting; on CI
+    # its stop landed ~33 ms after the host's check had read it running.
+    test "a sidecar still dying when a failing test's checks ran is a death, never RED",
+         context do
+      sandbox(context, [
+        {fn {"docker", ["wait", id], _} -> id == sidecar_id("red") end, ok("0\n")},
+        {fn {"docker", ["inspect", "-f", @sidecar_format, id], _} -> id == sidecar_id("red") end,
+         fn _call -> if waited?("red"), do: ok("false 0 0\n"), else: ok("true 0 0\n") end}
+      ])
+
+      assert run_verify(context, plan_v3()) == {:error, {:sidecar, :died}}
+
+      assert posted_body("verification") |> Map.take(["error", "red"]) == %{
+               "error" => "sandbox_died_red"
+             }
+    end
+
+    test "with no report exec, the same", context do
+      plan = Map.put(plan_v3(), "report", %{"format" => "exunit_trace", "argv" => nil})
+
+      sandbox(context, [
+        {fn {"docker", ["wait", id], _} -> id == sidecar_id("red") end, ok("0\n")},
+        {fn {"docker", ["inspect", "-f", @sidecar_format, id], _} -> id == sidecar_id("red") end,
+         fn _call -> if waited?("red"), do: ok("false 0 0\n"), else: ok("true 0 0\n") end}
+      ])
+
+      assert run_verify(context, plan) == {:error, {:sidecar, :died}}
+      assert posted_body("verification")["error"] == "sandbox_died_red"
+    end
+
+    test "a failing side's live sidecar: the bounded wait runs out, and the result stands; a passing side never waits",
+         context do
+      sandbox(context, [
+        {fn {"docker", ["wait", _id], _} -> true end, {:error, :timeout}}
+      ])
+
+      # The stubbed platform answers every judged body with verify_error.
+      assert run_verify(context, plan_v3()) == {:error, :verify_error}
+      body = posted_body("verification")
+      assert %{"exit_code" => 1, "timed_out" => false} = body["red"]
+
+      waits = for {"docker", ["wait", id], opts} <- FakeExec.calls(), do: {id, opts[:timeout_ms]}
+      assert [{id, ms}] = waits
+      assert id == sidecar_id("red")
+      # min(2 s, RED's deadline - now), from one reading of the clock: the
+      # deadline is minutes away, so exactly the 2 s.
+      assert ms == 2_000
+    end
+
+    test "a wait Docker can't answer is unknown state: the sandbox's error, never RED", context do
+      sandbox(context, [
+        {fn {"docker", ["wait", _id], _} -> true end,
+         ok("Error response from daemon: No such container\n", 1)}
+      ])
+
+      assert run_verify(context, plan_v3()) == {:error, {:sandbox, :inspect}}
+      assert posted_body("verification") |> Map.take(["error", "red"]) == %{"error" => "sandbox"}
+    end
+
+    test "a child OOM kill only the cgroup shows by the re-check is a death, never RED",
+         context do
+      plan = Map.put(plan_v3(), "report", %{"format" => "exunit_trace", "argv" => nil})
+      sandbox(context, [{fn {"docker", ["wait", _id], _} -> true end, {:error, :timeout}}])
+      platform(context, plan)
+      events = fn side -> if side == "red" and waited?("red"), do: @oom_events, else: @events end
+
+      assert Verify.run(%{issue: 7}, context.env, deps(context, cgroup_read: cgroup_read(events))) ==
+               {:error, {:test, :oom_killed}}
+
+      assert posted_body("verification") |> Map.take(["error", "red"]) == %{
+               "error" => "sandbox_died_red"
+             }
     end
 
     test "with no report exec, a child OOM kill Docker hasn't flagged yet is still a death, never RED",

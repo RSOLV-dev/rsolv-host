@@ -254,12 +254,17 @@ defmodule RsolvHost.Hostile.LifecycleTest do
 
   # H8: RED's SQL kills its database, then its JUnit fails. The hooks record
   # the RED sidecar's state before TEST's first exec and after each exec,
-  # with the host's check.
+  # with the host's check. After TEST's first exec the read waits (bounded)
+  # for a stop: the test fails as its backend dies, while the postmaster may
+  # still be exiting, and Docker reports the stop later still (run
+  # 50547358716: Running at this read, on the blinded build). Whether the
+  # host itself sees that death is its own legs' business (`settled/4`).
   defp h8(context, sql, opts \\ []) do
     test = self()
 
     record = fn
       %{side: "red", sidecar_ids: [id]} = arg, tag ->
+        if arg[:step] == :test, do: System.cmd("timeout", ["5", "docker", "wait", id])
         state = docker!(["inspect", "-f", @state, id])
         send(test, {:h8, {tag, arg[:step], arg[:check], state}})
         if tag == :after, do: send(test, {:h8_armed, armed(arg.test_id)})
