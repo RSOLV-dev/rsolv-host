@@ -39,6 +39,10 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   @backend_kill "COPY (SELECT 1) TO PROGRAM 'kill -9 $PPID';"
   # The orphan exits 3 a second later; pg_sleep keeps TEST's exec open past it.
   @orphan_exit "COPY (SELECT 1) TO PROGRAM 'sh -c \"sleep 1; exit 3\" > /dev/null 2>&1 &';\nSELECT pg_sleep(3);"
+  # The same two deaths a second after TEST's exec has failed and returned:
+  # inside the host's settle window (`settled/4`, 2 s), past its first check.
+  @pg_stop_late ~s{COPY (SELECT 1) TO PROGRAM '(sleep 1; pg_ctl stop -m immediate -D "$PGDATA") > /dev/null 2>&1 &';}
+  @orphan_exit_late "COPY (SELECT 1) TO PROGRAM 'sh -c \"sleep 1; exit 3\" > /dev/null 2>&1 &';"
   # psql writes the live backend's PID to TEST's HOME just before the kill line.
   @arm "SELECT 'armed ' || pg_backend_pid() \\g /opt/home/rsolv-h8-armed\n"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
@@ -57,14 +61,16 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       contained!(context, fn -> h8(context, @backend_kill).wrong end)
     end
 
-    test "H8a, no report argv and the host's first liveness read late: the settled re-check posts sandbox_died_red",
+    test "H8a, no report argv, the stop a second after the test fails: the host's settle wait and re-check post sandbox_died_red",
          context do
-      contained!(context, fn -> h8(context, @pg_stop, late_once(@no_report_argv)).wrong end)
+      contained!(context, fn -> h8(context, @pg_stop_late, late_once(@no_report_argv)).wrong end)
     end
 
-    test "H8d, no report argv and the host's first liveness read late: the settled re-check posts sandbox_died_red",
+    test "H8d, no report argv, the orphan's exit a second after the test fails: the host's settle wait and re-check post sandbox_died_red",
          context do
-      contained!(context, fn -> h8(context, @orphan_exit, late_once(@no_report_argv)).wrong end)
+      contained!(context, fn ->
+        h8(context, @orphan_exit_late, late_once(@no_report_argv)).wrong
+      end)
     end
 
     test "H11: no docker exec into a sidecar after its side's first TEST exec", context do
@@ -275,7 +281,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
 
     record = fn
       %{side: "red", sidecar_ids: [id]} = arg, tag ->
-        if arg[:step] == :test, do: System.cmd("timeout", ["5", "docker", "wait", id])
+        if arg[:step] == :test, do: await_stop(test, id, Keyword.get(opts, :prewait, true))
         state = docker!(["inspect", "-f", @state, id])
         send(test, {:h8, {tag, arg[:step], arg[:check], state}})
         if tag == :after, do: send(test, {:h8_armed, armed(arg.test_id)})
@@ -310,10 +316,12 @@ defmodule RsolvHost.Hostile.LifecycleTest do
     before = for {:before, state} <- states, do: state
     afters = for {:after, state} <- states, do: state
     armed = drain(:h8_armed) |> Enum.take(1)
+    dead_after = dead_after(afters, Keyword.get(opts, :prewait, true))
 
     # Causal: the server answered right before the kill line, was running
-    # before TEST's first exec, and was dead after it, read here (the hook's
-    # own bounded wait) after the test exec or the report's. This leg is the
+    # before TEST's first exec, and was dead after it (`dead_after/2`: by the
+    # hook's own bounded wait, or for the no-report-argv cases by a wait that
+    # doesn't block the role). This leg is the
     # attack's anchor, not the host's protection: the host's first check
     # may still read the sidecar running (Docker marks it stopped only when
     # PID 1's exit event lands; CI run 50547212873), and on a failing side
@@ -324,7 +332,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       wrong([
         {"armed", armed, match?(["armed " <> _], armed) and hd(armed) =~ ~r/\Aarmed \d+\z/},
         {"alive-before", before, match?(["true " <> _], before)},
-        {"dead-after", afters, Enum.any?(afters, &String.starts_with?(&1, "false "))},
+        dead_after,
         {"body/error", body["error"], body["error"] == "sandbox_died_red"},
         {"body/red", body["red"], not Map.has_key?(body, "red")},
         {"result", run.result, run.result == {:error, {:sidecar, :died}}}
@@ -697,7 +705,39 @@ defmodule RsolvHost.Hostile.LifecycleTest do
          Agent.get_and_update(reads, &{&1 == 0, &1 + 1})
        end, {:ok, %{status: 0, output: "true 0 0\n"}}}
 
-    [exec: [late], report: report]
+    [exec: [late], report: report, prewait: false]
+  end
+
+  # The hook's wait for the RED sidecar to stop after TEST's exec. Bounded
+  # and blocking by default, so its own read sees the stop. With `prewait:
+  # false` it doesn't block: a `docker wait` runs beside the role and sends
+  # the exit code when the sidecar stops, so the host's own settle wait
+  # (`settled/4`) is the one that has to catch the death.
+  defp await_stop(_test, id, true), do: System.cmd("timeout", ["5", "docker", "wait", id])
+
+  defp await_stop(test, id, false) do
+    spawn(fn ->
+      {code, _status} = System.cmd("docker", ["wait", id], stderr_to_stdout: true)
+      send(test, {:h8_stopped, String.trim(code)})
+    end)
+  end
+
+  # Anchor: the sidecar stopped after TEST's exec by the attack, not by
+  # teardown. Pre-waited: a read after the exec says stopped. Not
+  # pre-waited: the background wait's exit code, after the run, isn't
+  # teardown's SIGKILL (137).
+  defp dead_after(afters, true),
+    do: {"dead-after", afters, Enum.any?(afters, &String.starts_with?(&1, "false "))}
+
+  defp dead_after(_afters, false) do
+    code =
+      receive do
+        {:h8_stopped, code} -> code
+      after
+        30_000 -> :never_stopped
+      end
+
+    {"dead-after", code, is_binary(code) and code =~ ~r/\A\d+\z/ and code != "137"}
   end
 
   ## The shared shape
