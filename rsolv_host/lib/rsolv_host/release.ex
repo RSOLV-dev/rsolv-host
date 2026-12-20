@@ -77,8 +77,9 @@ defmodule RsolvHost.Release do
   Checks the ERTS tarball of every target being built (all of them, or only
   `BURRITO_TARGET` when that's set) and returns `release` with each one's
   `custom_erts` pointing at the checked bytes: the tarball is copied into a new
-  private (0700) directory, and that copy must match `erts.lock`. Burrito
-  unpacks the copy, so changing the source after this step changes nothing.
+  private (0700) directory, removed when the run ends, and that copy must match
+  `erts.lock`. Burrito unpacks the copy, so changing the source after this step
+  changes nothing.
   Raises `Mix.Error` naming the target otherwise.
 
   Options: `:lock` (default `"erts.lock"`), `:env` (default
@@ -89,6 +90,9 @@ defmodule RsolvHost.Release do
     lock = opts |> Keyword.get(:lock, "erts.lock") |> File.read!() |> JSON.decode!()
     env = Keyword.get_lazy(opts, :env, &System.get_env/0)
     stage = opts |> Keyword.get_lazy(:stage_root, &System.tmp_dir!/0) |> private_dir()
+    # Burrito.wrap reads the copy in a later step; the directory goes when the
+    # release run ends, whether it succeeds or raises.
+    System.at_exit(fn _status -> File.rm_rf(stage) end)
 
     targets =
       for {name, target} <- options |> Keyword.fetch!(:burrito) |> Keyword.fetch!(:targets) do

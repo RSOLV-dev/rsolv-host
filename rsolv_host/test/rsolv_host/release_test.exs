@@ -80,12 +80,48 @@ defmodule RsolvHost.ReleaseTest do
       assert File.read!(custom_erts(verified, :linux_x86_64)) == "x86 erts"
     end
 
+    # A real `elixir` process: the private directory has to outlive verify_erts
+    # (Burrito.wrap reads the copy later) and go when the release run ends.
+    defp run_release(lock, root, target) do
+      script = """
+      [lock, root, target] = System.argv()
+      targets = [{String.to_atom(target), [custom_erts: Path.join(root, target <> ".tar.gz")]}]
+      release = struct(Mix.Release, name: :rsolv_host, options: [burrito: [targets: targets]])
+      verified = RsolvHost.Release.verify_erts(release, lock: lock, env: %{}, stage_root: root)
+      IO.puts(File.regular?(verified.options[:burrito][:targets][String.to_atom(target)][:custom_erts]))
+      """
+
+      ebin = Path.dirname(:code.which(Release))
+
+      System.cmd("elixir", ["-pa", ebin, "-e", script, lock, root, target],
+        stderr_to_stdout: true
+      )
+    end
+
+    defp staged_dirs(root), do: Path.wildcard(Path.join(root, "rsolv-host-erts-*"))
+
+    test "when the release run ends, removes the private directory it staged the copy in",
+         %{tmp_dir: tmp_dir} do
+      {_tarballs, lock} = setup_erts(tmp_dir, %{})
+
+      assert {"true\n", 0} = run_release(lock, tmp_dir, "linux_x86_64")
+      assert staged_dirs(tmp_dir) == []
+    end
+
+    test "when the check raises, still removes the private directory", %{tmp_dir: tmp_dir} do
+      {_tarballs, lock} = setup_erts(tmp_dir, %{linux_x86_64: String.duplicate("0", 64)})
+
+      assert {out, 1} = run_release(lock, tmp_dir, "linux_x86_64")
+      assert out =~ "linux_x86_64"
+      assert staged_dirs(tmp_dir) == []
+    end
+
     test "when a tarball's hash differs from the lock, raises naming the target",
          %{tmp_dir: tmp_dir} do
       {tarballs, lock} = setup_erts(tmp_dir, %{linux_aarch64: String.duplicate("0", 64)})
 
       assert_raise Mix.Error, ~r/linux_aarch64.*SHA-256/, fn ->
-        Release.verify_erts(release(tarballs), lock: lock, env: %{})
+        verify(release(tarballs), lock, tmp_dir)
       end
     end
 
@@ -94,7 +130,7 @@ defmodule RsolvHost.ReleaseTest do
       File.rm!(tarballs.linux_x86_64)
 
       assert_raise Mix.Error, ~r/linux_x86_64/, fn ->
-        Release.verify_erts(release(tarballs), lock: lock, env: %{})
+        verify(release(tarballs), lock, tmp_dir)
       end
     end
 
@@ -102,7 +138,7 @@ defmodule RsolvHost.ReleaseTest do
       {tarballs, lock} = setup_erts(tmp_dir, %{linux_aarch64: ""})
 
       assert_raise Mix.Error, ~r/linux_aarch64/, fn ->
-        Release.verify_erts(release(tarballs), lock: lock, env: %{})
+        verify(release(tarballs), lock, tmp_dir)
       end
     end
 
@@ -118,7 +154,7 @@ defmodule RsolvHost.ReleaseTest do
       env = %{"BURRITO_TARGET" => "linux_x86_64"}
 
       assert_raise Mix.Error, ~r/linux_x86_64/, fn ->
-        Release.verify_erts(release(tarballs), lock: lock, env: env)
+        verify(release(tarballs), lock, tmp_dir, env)
       end
     end
 
@@ -133,7 +169,7 @@ defmodule RsolvHost.ReleaseTest do
         )
 
       assert_raise Mix.Error, ~r/linux_x86_64.*custom_erts/, fn ->
-        Release.verify_erts(release, lock: lock, env: %{})
+        verify(release, lock, tmp_dir)
       end
     end
 
@@ -150,7 +186,7 @@ defmodule RsolvHost.ReleaseTest do
         )
 
       assert_raise Mix.Error, ~r/linux_x86_64/, fn ->
-        Release.verify_erts(release, lock: lock, env: %{})
+        verify(release, lock, tmp_dir)
       end
     end
 
@@ -159,7 +195,7 @@ defmodule RsolvHost.ReleaseTest do
       release = release(Map.put(tarballs, :linux_riscv64, tarballs.linux_x86_64))
 
       assert_raise Mix.Error, ~r/linux_riscv64/, fn ->
-        Release.verify_erts(release, lock: lock, env: %{})
+        verify(release, lock, tmp_dir)
       end
     end
   end
