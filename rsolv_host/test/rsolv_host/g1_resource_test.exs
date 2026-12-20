@@ -1,7 +1,9 @@
 defmodule RsolvHost.G1ResourceTest do
   @moduledoc """
   RFC-151 plan T20: the G1 resource gate (G-C1 to G-C5, rows G1 a–e), run by
-  `mix test --only g1` (excluded by default) on the 7.7 GB hosted runners of
+  `mix test --only g1:true` (excluded by default; plain `--only g1` also
+  selects the two Docker-free `rise/2` tests, tagged `g1: false`) on the 7.7 GB
+  hosted runners of
   RSOLV-dev/rfc151-spike's `g1.yml`, against the exact commit to be tagged.
 
   - **G-C2, G-C3, G-C4 (rows d, e):** TEST holds a page-touched 2304 MiB
