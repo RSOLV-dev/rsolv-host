@@ -298,6 +298,9 @@ defmodule RsolvHost.BaseFactsOptionalTest do
       %{checkout: checkout, base: base}
     end
 
+    # Hundreds of file operations through the one file server: about 3 s idle,
+    # past ExUnit's 60 s default with every core busy.
+    @tag timeout: 300_000
     property "dropping the optional paths is reading as if they were never requested",
              %{checkout: checkout, base: base} do
       check all(

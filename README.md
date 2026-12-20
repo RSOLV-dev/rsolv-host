@@ -140,7 +140,7 @@ The binary wraps a glibc ERTS that we build ourselves from pinned sources
 (`rsolv_host/scripts/erts-inputs.env`), never Burrito's downloaded musl ERTS. `erts.lock`
 pins each architecture's ERTS tarball by SHA-256, and the release refuses any tarball that
 doesn't match (`RsolvHost.Release.verify_erts/2`). It checks a copy in a new private
-directory, and Burrito unpacks that copy, so the tarball can't change between check and use. Each architecture builds natively on its
+directory (removed when the build ends), and Burrito unpacks that copy, so the tarball can't change between check and use. Each architecture builds natively on its
 own machine; nothing runs under emulation. The ERTS build's apt packages all come from a
 fixed Ubuntu archive snapshot. The release is compiled with that same OTP (the ERTS tarball is
 a full OTP release, checked against `erts.lock` before use), plus Elixir, Hex and rebar3 files

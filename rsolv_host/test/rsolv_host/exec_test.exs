@@ -25,8 +25,10 @@ defmodule RsolvHost.ExecTest do
     test "a hung program is killed at the deadline" do
       started = System.monotonic_time(:millisecond)
 
-      assert {:error, :timeout} = Exec.run("sleep", ["5"], timeout_ms: 100)
-      assert System.monotonic_time(:millisecond) - started < 2_000
+      # Killed at 100 ms, well before the 30 s sleep ends: 10 s holds with every
+      # core busy (3.4 s measured; 2 s failed).
+      assert {:error, :timeout} = Exec.run("sleep", ["30"], timeout_ms: 100)
+      assert System.monotonic_time(:millisecond) - started < 10_000
     end
 
     test "output over the cap is refused" do
