@@ -697,20 +697,40 @@ defmodule RsolvHost.SidecarTest do
   end
 
   # FakeExec.script/1 registers the test process once, so each test scripts exactly once.
-  describe "await_exit/3 (a failing side's bounded wait for a dying sidecar)" do
+  describe "await_exit/5 (a failing side's bounded wait for a dying sidecar)" do
     defp waits,
       do: for({"docker", ["wait", id], opts} <- FakeExec.calls(), do: {id, opts[:timeout_ms]})
 
-    test "a stop or a wait that runs out is :ok; the re-check reads what happened" do
+    # A clock reading `times` in turn (ms), so every bound is exact.
+    defp clock(times) do
+      {:ok, agent} = Agent.start_link(fn -> times end)
+      fn -> Agent.get_and_update(agent, fn [t | rest] -> {t, rest} end) end
+    end
+
+    test "each wait gets what's left of min(bound, deadline - now): the bound when the deadline is far" do
       FakeExec.script([
         {fn {"docker", ["wait", id], _} -> id == "s1" end, ok("0\n")},
         {fn {"docker", ["wait", id], _} -> id == "s2" end, {:error, :timeout}}
       ])
 
-      assert Sidecar.await_exit(FakeExec, ["s1", "s2"], now() + 1_234) == :ok
-      assert [{"s1", first}, {"s2", second}] = waits()
-      assert first in (1_234 - 100)..1_234
-      assert second <= first
+      assert Sidecar.await_exit(FakeExec, ["s1", "s2"], 2_000, 60_000, clock([1_000, 1_300])) ==
+               :ok
+
+      assert waits() == [{"s1", 2_000}, {"s2", 1_700}]
+    end
+
+    test "the deadline when it is nearer than the bound" do
+      FakeExec.script([{fn {"docker", ["wait", _], _} -> true end, ok("0\n")}])
+      assert Sidecar.await_exit(FakeExec, ["s1"], 2_000, 2_234, clock([1_000])) == :ok
+      assert waits() == [{"s1", 1_234}]
+    end
+
+    test "a deadline already reached, or a bound used up, waits not at all" do
+      FakeExec.script([{fn {"docker", ["wait", _], _} -> true end, ok("0\n")}])
+      assert Sidecar.await_exit(FakeExec, ["s1"], 2_000, 1_000, clock([1_000])) == :ok
+      assert Sidecar.await_exit(FakeExec, ["s1"], 2_000, 995, clock([1_000])) == :ok
+      assert Sidecar.await_exit(FakeExec, ["s1", "s2"], 2_000, 60_000, clock([0, 2_000])) == :ok
+      assert waits() == [{"s1", 2_000}]
     end
 
     test "a wait Docker can't answer is unknown state: the sandbox's error, and no further wait" do
@@ -723,21 +743,12 @@ defmodule RsolvHost.SidecarTest do
       for failed <- ["gone", "noexec"],
           do:
             assert(
-              Sidecar.await_exit(FakeExec, [failed, "s2"], now() + 1_000) ==
+              Sidecar.await_exit(FakeExec, [failed, "s2"], 2_000, 60_000, clock([0, 0])) ==
                 {:error, {:sandbox, :inspect}}
             )
 
-      assert Enum.map(waits(), &elem(&1, 0)) == ["gone", "noexec"]
+      assert waits() == [{"gone", 2_000}, {"noexec", 2_000}]
     end
-
-    test "a deadline already reached waits not at all" do
-      FakeExec.script([])
-      assert Sidecar.await_exit(FakeExec, ["s1"], now()) == :ok
-      assert Sidecar.await_exit(FakeExec, ["s1"], now() - 5) == :ok
-      assert waits() == []
-    end
-
-    defp now, do: System.monotonic_time(:millisecond)
   end
 
   describe "after_exec/1 (§2.4 step 6, after every TEST exec)" do

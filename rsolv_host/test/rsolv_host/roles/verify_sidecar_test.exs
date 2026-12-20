@@ -663,24 +663,9 @@ defmodule RsolvHost.Roles.VerifySidecarTest do
       waits = for {"docker", ["wait", id], opts} <- FakeExec.calls(), do: {id, opts[:timeout_ms]}
       assert [{id, ms}] = waits
       assert id == sidecar_id("red")
-      # min(2 s, the side's deadline - now): far from RED's deadline, the 2 s.
-      assert ms in 1_900..2_000
-    end
-
-    test "the wait is clamped to the side's deadline when less than 2 s is left", context do
-      sandbox(context, [{fn {"docker", ["wait", _id], _} -> true end, {:error, :timeout}}])
-      platform(context, plan_v3())
-      # stages = budget - 5 min reserve; RED gets half: about 1.6 s from the start.
-      budget = 300_000 + 3_200
-      Verify.run(%{issue: 7}, context.env, deps(context, budget_ms: budget))
-
-      assert [{_id, ms} | _] =
-               for(
-                 {"docker", ["wait", id], opts} <- FakeExec.calls(),
-                 do: {id, opts[:timeout_ms]}
-               )
-
-      assert ms in 1..1_600
+      # min(2 s, RED's deadline - now), from one reading of the clock: the
+      # deadline is minutes away, so exactly the 2 s.
+      assert ms == 2_000
     end
 
     test "a wait Docker can't answer is unknown state: the sandbox's error, never RED", context do

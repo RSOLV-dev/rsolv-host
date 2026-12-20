@@ -984,7 +984,7 @@ defmodule RsolvHost.Roles.Verify do
   defp settled({:ok, _failed} = result, %{test_side: side} = ctx, sbx, deadline) do
     ids = Sandbox.sidecar_ids(sbx)
 
-    with :ok <- Sidecar.await_exit(sbx.exec, ids, min(now() + @settle_ms, deadline)) do
+    with :ok <- Sidecar.await_exit(sbx.exec, ids, @settle_ms, deadline) do
       Sidecar.after_exec(%{
         exec: sbx.exec,
         test_id: sbx.ids.sandbox,
