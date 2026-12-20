@@ -443,6 +443,10 @@ defmodule RsolvHost.Roles.Verify do
 
     defp observe_hook(ctx, dirs), do: hook(ctx, :observe, dirs)
 
+    # The host's reads of TEST's cgroup (`Sidecar.after_exec/1`); a release
+    # always reads the files.
+    defp host_read(ctx), do: dep(ctx, :cgroup_read, &File.read/1)
+
     defp ids(sbx), do: %{test_id: sbx.ids.sandbox, sidecar_ids: Sandbox.sidecar_ids(sbx)}
 
     defp hook(ctx, name, arg) do
@@ -472,6 +476,7 @@ defmodule RsolvHost.Roles.Verify do
 
     defp unpinned(_ctx), do: %{}
     defp observe_hook(_ctx, _dirs), do: :ok
+    defp host_read(_ctx), do: &File.read/1
     defp before_test_hook(_ctx, _sbx, _side), do: :ok
     defp after_test_exec_hook(_ctx, _sbx, _step, _check), do: :ok
   end
@@ -995,7 +1000,8 @@ defmodule RsolvHost.Roles.Verify do
       Sidecar.after_exec(%{
         exec: sbx.exec,
         test_id: sbx.ids.sandbox,
-        sidecar_ids: Sandbox.sidecar_ids(sbx)
+        sidecar_ids: Sandbox.sidecar_ids(sbx),
+        read: host_read(ctx)
       })
 
     after_test_exec_hook(ctx, sbx, step, check)

@@ -13,7 +13,7 @@ defmodule RsolvHost.Roles.VerifyHooksBuildTest do
   # Every key the role may read from its `deps`. A new key fails the
   # allowlist test below until it is classified here: a hook (test-only) or
   # a general dep.
-  @hook_only [:observe, :sidecar_entry, :before_test, :after_test_exec]
+  @hook_only [:observe, :sidecar_entry, :before_test, :after_test_exec, :cgroup_read]
   @general [:io, :probe, :stat, :budget_ms, :disk_poll_ms, :disk_allowance_bytes, :meminfo]
   @hooks @hook_only ++ [:allow_unpinned]
 
