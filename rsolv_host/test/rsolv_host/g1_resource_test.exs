@@ -33,7 +33,16 @@ defmodule RsolvHost.G1ResourceTest do
 
   alias RsolvHost.{Hostile, TimingExec, VerifyDocker}
 
-  import Hostile, only: [wrong: 1, drain: 1]
+  import Hostile,
+    only: [
+      wrong: 1,
+      drain: 1,
+      cgroup_dir: 1,
+      cgroup_int: 2,
+      kernel_log: 0,
+      since: 1,
+      global_oom: 1
+    ]
 
   @moduletag :g1
   @moduletag timeout: 1_800_000
@@ -64,7 +73,6 @@ defmodule RsolvHost.G1ResourceTest do
   @du_max_ms 10_000
   @gap_max_ms 7_000
   @verify_error %{"verification" => {200, %{verification: "verify_error", reasons: ["sandbox"]}}}
-  @oom_kill ~r/oom-kill:constraint=(\w+),.*oom_memcg=([^,]*),task_memcg=([^,]*),task=([^,]+),pid=(\d+)/
   @inspect_all [limit: :infinity, printable_limit: :infinity]
 
   setup_all do
@@ -490,24 +498,6 @@ defmodule RsolvHost.G1ResourceTest do
     String.to_integer(kib) * 1024
   end
 
-  defp cgroup_dir(id) do
-    with pid when pid not in ["", "0"] <- docker!(["inspect", "-f", "{{.State.Pid}}", id]),
-         {:ok, "0::" <> path} <- File.read("/proc/#{pid}/cgroup") do
-      Path.join("/sys/fs/cgroup", String.trim(path))
-    else
-      other -> {:unread, other}
-    end
-  end
-
-  defp cgroup_int(dir, file) when is_binary(dir) do
-    case File.read(Path.join(dir, file)) do
-      {:ok, text} -> int(String.trim(text))
-      {:error, _gone} -> nil
-    end
-  end
-
-  defp cgroup_int(_unread, _file), do: nil
-
   defp oom_kills_in(dir) when is_binary(dir) do
     with {:ok, events} <- File.read(Path.join(dir, "memory.events")),
          [_, kills] <- Regex.run(~r/^oom_kill (\d+)$/m, events) do
@@ -552,30 +542,6 @@ defmodule RsolvHost.G1ResourceTest do
         into: %{},
         do: {k, %{added: MapSet.to_list(added), gone: MapSet.to_list(gone)}}
   end
-
-  ## The kernel log (as root)
-
-  defp kernel_log, do: Hostile.root!(["dmesg"]) |> String.split("\n", trim: true)
-
-  defp since(before) do
-    seen = MapSet.new(before)
-    Enum.reject(kernel_log(), &MapSet.member?(seen, &1))
-  end
-
-  # A global OOM: an `Out of memory:` line without CONSTRAINT_MEMCG (the
-  # kernel's non-memcg kill line), or a kill under another constraint.
-  defp global_oom(lines),
-    do:
-      Enum.filter(
-        lines,
-        &(&1 =~ ~r/Out of memory/ and not (&1 =~ ~r/Memory cgroup out of memory/))
-      ) ++
-        for(
-          line <- lines,
-          [c | _] <- [Regex.run(@oom_kill, line, capture: :all_but_first)],
-          c != "CONSTRAINT_MEMCG",
-          do: line
-        )
 
   ## Recording
 
