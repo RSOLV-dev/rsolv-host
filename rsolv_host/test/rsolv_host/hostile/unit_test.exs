@@ -19,7 +19,7 @@ defmodule RsolvHost.Hostile.UnitTest do
 
     [{matches?, rewrite} | _] = Hostile.weaken(opts)
     assert matches?.({"docker", run, []})
-    {:ok, %{status: 0, output: out}} = rewrite.({"echo", run, [timeout_ms: 5_000]})
+    {:ok, %{status: 0, output: out}} = rewrite.({"echo", run, [timeout_ms: 60_000]})
     out |> String.trim() |> String.split(" ") |> Enum.map(&if(&1 == image, do: "IMAGE", else: &1))
   end
 

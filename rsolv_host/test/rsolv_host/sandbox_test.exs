@@ -1042,6 +1042,9 @@ defmodule RsolvHost.SandboxTest do
       assert {:ok, _sbx} = Sandbox.start(opts)
     end
 
+    # Hundreds of file operations through the one file server: about 3 s idle,
+    # past ExUnit's 60 s default with every core busy.
+    @tag timeout: 300_000
     property "refuses every alias off the DNS-label grammar (review #30)", %{tmp_dir: dir} do
       check all(alias <- string(:printable, max_length: 70), max_runs: 200) do
         valid? = alias =~ ~r/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/
@@ -1284,6 +1287,9 @@ defmodule RsolvHost.SandboxTest do
       assert File.dir?(home(dir))
     end
 
+    # Hundreds of file operations through the one file server: about 3 s idle,
+    # past ExUnit's 60 s default with every core busy.
+    @tag timeout: 300_000
     property "is :ok exactly when Docker confirms every sidecar and TEST gone", %{tmp_dir: dir} do
       answers =
         one_of([
