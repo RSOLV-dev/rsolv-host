@@ -99,6 +99,8 @@ jobs:
           mix release
           test "$(find "$XDG_CACHE_HOME" -path '*burrito*' -type f | wc -l)" -eq 0
       - name: Smoke-test the real binary
+        # smoke.sh bounds each run of the binary; this bounds the whole step.
+        timeout-minutes: 15
         run: scripts/smoke.sh "burrito_out/rsolv_host_linux_$ARCH" --online
       - name: Name the asset and record its checksum
         run: |

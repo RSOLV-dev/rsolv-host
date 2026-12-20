@@ -121,6 +121,8 @@ jobs:
           echo "files in Burrito's download cache: $downloads"
           test "$downloads" -eq 0
       - name: Smoke-test the real binary
+        # smoke.sh bounds each run of the binary; this bounds the whole step.
+        timeout-minutes: 15
         run: scripts/smoke.sh "burrito_out/rsolv_host_linux_$ARCH" --online
       - name: Record the artifact's digest
         run: |

@@ -16,10 +16,17 @@ loader=/tmp/libc-musl-$musl.so
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
+# Every run of the binary is bounded: a hung VM is killed (with its process
+# group) after $limit seconds and reported as "hung", never left to the job timeout.
+limit=120
+bounded() { timeout -s KILL "$limit" "$@"; }
+# code <exit status>: the status, or "hung" when bounded() killed the run
+code() { if [ "$1" = 137 ]; then echo hung; else echo "$1"; fi; }
 # run <install-dir> <args...>: runs the binary from a scratch cwd, prints its exit code
 run() {
-  local dir=$1; shift
-  (cd "$work" && RSOLV_HOST_INSTALL_DIR=$dir "$bin" "$@" >"$work/out" 2>&1) && echo 0 || echo $?
+  local dir=$1 rc=0; shift
+  (cd "$work" && RSOLV_HOST_INSTALL_DIR=$dir bounded "$bin" "$@" >"$work/out" 2>&1) || rc=$?
+  code "$rc"
 }
 tree_digest() { (cd "$1" && find . -type f ! -name _metadata.json -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); }
 
@@ -81,12 +88,13 @@ fi
 # Burrito's wrapper, with the arguments and environment its launcher passes;
 # prints the exit code. Extra VM arguments go before `-extra <command>`.
 erlexec() {
-  local rel; rel=$(echo "$erts_root"/releases/*/vm.args); rel=${rel%/vm.args}
-  (cd "$work" && env ROOTDIR="$erts_root" BINDIR="$(echo "$erts_root"/erts-*/bin)" \
+  local rel rc=0; rel=$(echo "$erts_root"/releases/*/vm.args); rel=${rel%/vm.args}
+  (cd "$work" && bounded env ROOTDIR="$erts_root" BINDIR="$(echo "$erts_root"/erts-*/bin)" \
     RELEASE_ROOT="$erts_root" __BURRITO=1 RSOLV_HOST_INSTALL_DIR="$install" \
     "$erts_root"/erts-*/bin/erlexec -elixir ansi_enabled true -noshell -s elixir start_cli \
     -mode embedded -setcookie smoke -boot "$rel/start" -boot_var RELEASE_LIB "$erts_root/lib" \
-    -args_file "$rel/vm.args" -config "$rel/sys.config" "$@" >"$work/out" 2>&1) && echo 0 || echo $?
+    -args_file "$rel/vm.args" -config "$rel/sys.config" "$@" >"$work/out" 2>&1) || rc=$?
+  code "$rc"
 }
 
 # 5. Crash dumps. A bad kernel parameter makes the VM halt with "Kernel pid
@@ -151,8 +159,9 @@ for assignment in "LD_PRELOAD=$work/pwn.so" "LD_AUDIT=$work/pwn.so" "LD_LIBRARY_
 done
 
 # 6. Concurrent first runs. The reusable workflow serializes the first run;
-#    this records what an unserialized race does, and checks it can't leave a
-#    corrupt extraction behind for the next (warm) run to trust.
+#    unserialized, every racer must still start: the wrapper extracts into a
+#    private directory and renames it into place, so no racer's VM reads a file
+#    another racer is rewriting (an empty io_lib.beam hangs the VM at boot).
 ref=$(tree_digest "$erts_root")
 for round in 1 2 3; do
   race="$RUNNER_TEMP/race-$round"
@@ -160,16 +169,21 @@ for round in 1 2 3; do
   for i in 1 2 3 4; do
     (
       rc=0
-      cd "$work" && RSOLV_HOST_INSTALL_DIR=$race "$bin" version >"$work/race-$round-$i.out" 2>&1 || rc=$?
-      echo "$rc" >"$work/race-$round-$i.rc"
+      cd "$work" && RSOLV_HOST_INSTALL_DIR=$race bounded "$bin" version >"$work/race-$round-$i.out" 2>&1 || rc=$?
+      code "$rc" >"$work/race-$round-$i.rc"
     ) &
     pids+=($!)
   done
   wait "${pids[@]}"
   codes=$(cat "$work"/race-"$round"-*.rc | tr '\n' ' ')
-  [ "$(run "$race" version)" = 0 ] || fail "warm run after race round $round"
+  for i in 1 2 3 4; do
+    [ "$(cat "$work/race-$round-$i.rc")" = 0 ] || { cat "$work/race-$round-$i.out"; fail "race round $round: racer $i exited [$(cat "$work/race-$round-$i.rc")] (all: [$codes])"; }
+  done
+  [ "$(run "$race" version)" = 0 ] || { cat "$work/out"; fail "warm run after race round $round"; }
   digest=$(tree_digest "$(find "$race/.burrito" -mindepth 1 -maxdepth 1 -type d -print -quit)")
   [ "$digest" = "$ref" ] || fail "race round $round left a different tree"
+  leftovers=$(find "$race" -mindepth 1 -maxdepth 1 ! -name .burrito)
+  [ -z "$leftovers" ] || fail "race round $round left extraction directories: $leftovers"
   ok "race round $round: 4 concurrent cold runs exited [$codes]; warm run 0; tree identical to a serial extraction"
 done
 echo "smoke: all checks passed"

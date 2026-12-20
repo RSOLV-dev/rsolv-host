@@ -1,0 +1,40 @@
+--- a/src/wrapper.zig
++++ b/src/wrapper.zig
+@@ -96,7 +96,7 @@
+             try Io.Dir.cwd().createDirPath(io, install_dir);
+         }
+ 
+-        try do_payload_install(io, arena, install_dir, metadata_path);
++        try rsolvhostInstall(io, arena, install_dir, metadata_path);
+     } else {
+         log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
+     }
+@@ -244,3 +244,28 @@
+         log.debug("Wrote musl runtime file: {s}", .{build_options.MUSL_RUNTIME_PATH});
+     }
+ }
++
++// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch). Burrito
++// extracts in place, truncating and rewriting every file, with _metadata.json
++// written last as the only mark of a finished install. So concurrent first
++// runs rewrite files under a VM another run has already started: an io_lib.beam
++// read while it's empty hangs that VM at boot, and a beam.smp being executed
++// makes the rewriting run fail (FileBusy). Instead, each run extracts into its
++// own directory beside the install root (outside it, so the cleanup of older
++// versions never scans it) and renames that into place. The rename replaces
++// only the empty install_dir; once another run's rename has landed it fails
++// with DirNotEmpty, and this run uses that complete install.
++fn rsolvhostInstall(io: Io, arena: std.mem.Allocator, install_dir: []const u8, metadata_path: []const u8) !void {
++    const base = std.fs.path.dirname(install_dir).?;
++    const private = try std.fmt.allocPrint(arena, "{s}.partial-{d}", .{ base, std.os.linux.getpid() });
++    Io.Dir.cwd().deleteTree(io, private) catch {};
++    try Io.Dir.cwd().createDirPath(io, private);
++    defer Io.Dir.cwd().deleteTree(io, private) catch {};
++
++    const private_metadata = try std.fs.path.join(arena, &.{ private, "_metadata.json" });
++    try do_payload_install(io, arena, private, private_metadata);
++    Io.Dir.cwd().rename(private, Io.Dir.cwd(), install_dir, io) catch |err| switch (err) {
++        error.DirNotEmpty => try Io.Dir.cwd().access(io, metadata_path, .{}),
++        else => return err,
++    };
++}

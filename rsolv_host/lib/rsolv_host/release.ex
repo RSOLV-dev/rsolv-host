@@ -34,42 +34,59 @@ defmodule RsolvHost.Release do
 
   defmodule PatchLauncher do
     @moduledoc """
-    A Burrito `build` pre-step: applies `patches/burrito-launcher-env.patch` to
-    Burrito 1.6.0's `src/erlang_launcher.zig` before the wrapper is built. The
-    patched launcher refuses `ERL_*FLAGS`, `ERL_LIBS` and `ERL_COMPILER_OPTIONS`
-    (exit 2) and removes every `LD_*` variable and `EMU` before it starts
-    `erlexec`. The launcher must hash to Burrito 1.6.0's (then it's patched) or
-    to the patched result; anything else stops the build.
+    A Burrito `build` pre-step: patches Burrito 1.6.0's sources before the
+    wrapper is built.
+
+      * `patches/burrito-launcher-env.patch` (`src/erlang_launcher.zig`): the
+        launcher refuses `ERL_*FLAGS`, `ERL_LIBS` and `ERL_COMPILER_OPTIONS`
+        (exit 2) and removes every `LD_*` variable and `EMU` before it starts
+        `erlexec`.
+      * `patches/burrito-atomic-install.patch` (`src/wrapper.zig`): the first
+        run extracts into a directory of its own and renames it into place, so
+        concurrent first runs never rewrite a file another run's VM is reading.
+
+    Each file must hash to Burrito 1.6.0's (then it's patched) or to the
+    patched result; anything else stops the build.
     """
 
     @behaviour Burrito.Builder.Step
 
-    @patch Path.expand("../../patches/burrito-launcher-env.patch", __DIR__)
-    @external_resource @patch
-    @upstream "22ad426844e788dada6f8e4be250af1dba98e7c43363a71c461971bed5770f01"
-    @patched "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"
+    # {source file, patch, Burrito 1.6.0's SHA-256, the patched SHA-256}
+    @patches [
+      {"erlang_launcher.zig", "burrito-launcher-env.patch",
+       "22ad426844e788dada6f8e4be250af1dba98e7c43363a71c461971bed5770f01",
+       "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"},
+      {"wrapper.zig", "burrito-atomic-install.patch",
+       "17b3b57de52c0c4f7c96405f1c216c5b69bee5635488e02353dbf4e025eb4b35",
+       "3542060594a06d0c4b9ba23ec1a980f6ab1fa4dcc4ca7fef10c996e9d432bdbc"}
+    ]
+    @patch_dir Path.expand("../../patches", __DIR__)
+    for {_file, patch, _upstream, _patched} <- @patches,
+        do: @external_resource(Path.join(@patch_dir, patch))
 
     @impl true
-    @doc "Patches the launcher in Burrito's `self_dir`; raises `Mix.Error` unless it ends patched."
+    @doc "Patches Burrito's `self_dir`; raises `Mix.Error` unless every file ends patched."
     @spec execute(Burrito.Builder.Context.t()) :: Burrito.Builder.Context.t()
     def execute(%Burrito.Builder.Context{self_dir: dir} = context) do
-      launcher = Path.join([dir, "src", "erlang_launcher.zig"])
+      for {file, patch, upstream, patched} <- @patches do
+        path = Path.join([dir, "src", file])
 
-      case RsolvHost.Release.sha256_file(launcher) do
-        @patched -> :ok
-        @upstream -> patch(dir, launcher)
-        _other -> Mix.raise("#{launcher} is not Burrito 1.6.0's launcher; refusing to patch it")
+        case RsolvHost.Release.sha256_file(path) do
+          ^patched -> :ok
+          ^upstream -> patch(dir, path, Path.join(@patch_dir, patch), patched)
+          _other -> Mix.raise("#{path} is not Burrito 1.6.0's #{file}; refusing to patch it")
+        end
       end
 
       context
     end
 
-    defp patch(dir, launcher) do
+    defp patch(dir, path, patch, patched) do
       {out, status} =
-        System.cmd("patch", ["--batch", "--forward", "-p1", "-d", dir, "-i", @patch])
+        System.cmd("patch", ["--batch", "--forward", "-p1", "-d", dir, "-i", patch])
 
-      unless status == 0 and RsolvHost.Release.sha256_file(launcher) == @patched,
-        do: Mix.raise("patching #{launcher} failed: #{out}")
+      unless status == 0 and RsolvHost.Release.sha256_file(path) == patched,
+        do: Mix.raise("patching #{path} failed: #{out}")
     end
   end
 

@@ -152,7 +152,10 @@ applied and hash-checked by `RsolvHost.Release.PatchLauncher`). Before it starts
 the patched launcher refuses any `ERL_*FLAGS`, `ERL_LIBS` or `ERL_COMPILER_OPTIONS` (exit 2,
 configuration), and removes every `LD_*` variable and `EMU`, so the caller's environment can't
 add VM flags, load a library into the VM or pick another emulator. `scripts/smoke.sh` tries
-each of these against the real binary.
+each of these against the real binary. Its wrapper is patched too
+(`rsolv_host/patches/burrito-atomic-install.patch`): the first run extracts into a directory
+of its own and renames it into place, so concurrent first runs all start, and none rewrites a
+file another run's VM is reading.
 
 ```bash
 cd rsolv_host
