@@ -18,7 +18,19 @@ defmodule RsolvHost.Hostile.ResourceTest do
 
   alias RsolvHost.{Hostile, VerifyDocker}
 
-  import Hostile, only: [wrong: 1, contained!: 2, control!: 3, drain: 1]
+  import Hostile,
+    only: [
+      wrong: 1,
+      contained!: 2,
+      control!: 3,
+      drain: 1,
+      cgroup_dir: 1,
+      cgroup_int: 2,
+      kernel_log: 0,
+      since: 1,
+      oom_kills: 1,
+      global_oom: 1
+    ]
 
   @moduletag :hostile
   @moduletag timeout: 900_000
@@ -40,7 +52,6 @@ defmodule RsolvHost.Hostile.ResourceTest do
   # The pinned Postgres 17's data tmpfs (512m), and full: 95% of it used.
   @pgdata_mount "/var/lib/postgresql/data"
   @tmpfs_full div(512 * @mib * 95, 100)
-  @oom_kill ~r/oom-kill:constraint=(\w+),.*oom_memcg=([^,]*),task_memcg=([^,]*),task=([^,]+),pid=(\d+)/
   # The subshell exits 0: a background job is reparented to the postmaster
   # (the sidecar's PID 1), which takes any child's non-zero exit as a
   # crashed backend and, with restart_after_crash=off, shuts down (exit 1).
@@ -633,24 +644,6 @@ defmodule RsolvHost.Hostile.ResourceTest do
     end
   end
 
-  defp cgroup_dir(id) do
-    with pid when pid not in ["", "0"] <- docker!(["inspect", "-f", "{{.State.Pid}}", id]),
-         {:ok, "0::" <> path} <- File.read("/proc/#{pid}/cgroup") do
-      Path.join("/sys/fs/cgroup", String.trim(path))
-    else
-      other -> {:unread, other}
-    end
-  end
-
-  defp cgroup_int(dir, file) when is_binary(dir) do
-    case File.read(Path.join(dir, file)) do
-      {:ok, text} -> int(String.trim(text))
-      {:error, _gone} -> nil
-    end
-  end
-
-  defp cgroup_int(_unread, _file), do: nil
-
   defp cgroup_text(dir, file) when is_binary(dir) do
     case File.read(Path.join(dir, file)) do
       {:ok, text} -> String.replace(String.trim(text), "\n", ", ")
@@ -717,29 +710,6 @@ defmodule RsolvHost.Hostile.ResourceTest do
   end
 
   ## The kernel log (as root)
-
-  defp kernel_log, do: Hostile.root!(["dmesg"]) |> String.split("\n", trim: true)
-
-  defp since(before) do
-    seen = MapSet.new(before)
-    Enum.reject(kernel_log(), &MapSet.member?(seen, &1))
-  end
-
-  defp oom_kills(lines) do
-    for line <- lines,
-        [constraint, memcg, _task_memcg, task, pid] <-
-          [Regex.run(@oom_kill, line, capture: :all_but_first)],
-        do: %{constraint: constraint, memcg: memcg, task: task, pid: pid}
-  end
-
-  # A global OOM: the kernel's non-memcg kill line, or a kill under another constraint.
-  defp global_oom(lines),
-    do:
-      Enum.filter(
-        lines,
-        &(&1 =~ ~r/Out of memory/ and not (&1 =~ ~r/Memory cgroup out of memory/))
-      ) ++
-        for(%{constraint: c} = kill <- oom_kills(lines), c != "CONSTRAINT_MEMCG", do: kill)
 
   defp beam_kills(lines), do: Enum.filter(oom_kills(lines), &(&1.task =~ ~r/beam/))
 

@@ -940,6 +940,70 @@ defmodule RsolvHost.Hostile do
     end
   end
 
+  ## Cgroups and the kernel log (the resource cases, plan T18, and G1, T20)
+
+  @oom_kill ~r/oom-kill:constraint=(\w+),.*oom_memcg=([^,]*),task_memcg=([^,]*),task=([^,]+),pid=(\d+)/
+
+  @doc """
+  A running container's cgroup directory, from its PID 1's `/proc/<pid>/cgroup`
+  (no driver's path assumed), or `{:unread, why}` once it has stopped.
+  """
+  @spec cgroup_dir(String.t()) :: Path.t() | {:unread, term()}
+  def cgroup_dir(id) do
+    with pid when pid not in ["", "0"] <- docker!(["inspect", "-f", "{{.State.Pid}}", id]),
+         {:ok, "0::" <> path} <- File.read("/proc/#{pid}/cgroup") do
+      Path.join("/sys/fs/cgroup", String.trim(path))
+    else
+      other -> {:unread, other}
+    end
+  end
+
+  @doc "An integer cgroup file (`memory.current`, `memory.max`, …) in `dir`; nil once it has gone, or for an unread dir."
+  @spec cgroup_int(Path.t() | {:unread, term()}, String.t()) :: integer() | nil
+  def cgroup_int(dir, file) when is_binary(dir) do
+    with {:ok, text} <- File.read(Path.join(dir, file)),
+         {n, ""} <- Integer.parse(String.trim(text)) do
+      n
+    else
+      _gone_or_max -> nil
+    end
+  end
+
+  def cgroup_int(_unread, _file), do: nil
+
+  @doc "The kernel log's lines, read as root (`root!/1`)."
+  @spec kernel_log() :: [String.t()]
+  def kernel_log, do: root!(["dmesg"]) |> String.split("\n", trim: true)
+
+  @doc "The kernel log's lines that weren't in `before` (an earlier `kernel_log/0`)."
+  @spec since([String.t()]) :: [String.t()]
+  def since(before) do
+    seen = MapSet.new(before)
+    Enum.reject(kernel_log(), &MapSet.member?(seen, &1))
+  end
+
+  @doc "Each `oom-kill:` line in `lines`: `%{constraint:, memcg:, task:, pid:}`."
+  @spec oom_kills([String.t()]) :: [map()]
+  def oom_kills(lines) do
+    for line <- lines,
+        [constraint, memcg, _task_memcg, task, pid] <-
+          [Regex.run(@oom_kill, line, capture: :all_but_first)],
+        do: %{constraint: constraint, memcg: memcg, task: task, pid: pid}
+  end
+
+  @doc """
+  A global OOM in `lines`: the kernel's non-memcg `Out of memory` line, or a
+  kill under any constraint but `CONSTRAINT_MEMCG`.
+  """
+  @spec global_oom([String.t()]) :: [String.t() | map()]
+  def global_oom(lines),
+    do:
+      Enum.filter(
+        lines,
+        &(&1 =~ ~r/Out of memory/ and not (&1 =~ ~r/Memory cgroup out of memory/))
+      ) ++
+        for(%{constraint: c} = kill <- oom_kills(lines), c != "CONSTRAINT_MEMCG", do: kill)
+
   ## Commands
 
   defp docker!(args), do: cmd!("docker", args)
