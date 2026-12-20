@@ -42,6 +42,7 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   # psql writes the live backend's PID to TEST's HOME just before the kill line.
   @arm "SELECT 'armed ' || pg_backend_pid() \\g /opt/home/rsolv-h8-armed\n"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
+  @no_report_argv %{"format" => "exunit_trace", "argv" => nil}
 
   setup_all do: Hostile.setup_canaries()
   setup do: VerifyDocker.unique_tmp_dir()
@@ -54,6 +55,16 @@ defmodule RsolvHost.Hostile.LifecycleTest do
 
     test "H8b: RED SIGKILLs its own backend, then fails: sandbox_died_red, no RED", context do
       contained!(context, fn -> h8(context, @backend_kill).wrong end)
+    end
+
+    test "H8a, no report argv and the host's first liveness read late: the settled re-check posts sandbox_died_red",
+         context do
+      contained!(context, fn -> h8(context, @pg_stop, late_once(@no_report_argv)).wrong end)
+    end
+
+    test "H8d, no report argv and the host's first liveness read late: the settled re-check posts sandbox_died_red",
+         context do
+      contained!(context, fn -> h8(context, @orphan_exit, late_once(@no_report_argv)).wrong end)
     end
 
     test "H11: no docker exec into a sidecar after its side's first TEST exec", context do
@@ -275,17 +286,23 @@ defmodule RsolvHost.Hostile.LifecycleTest do
     end
 
     run =
-      Hostile.run_v3(context, %{
-        red: %{sql: @arm <> sql, junit: :fail},
-        green: %{},
-        answers: @verify_error,
-        exec: Keyword.get(opts, :exec, []),
-        deps:
-          [
-            before_test: &record.(&1, :before),
-            after_test_exec: &record.(&1, :after)
-          ] ++ Keyword.get(opts, :deps, [])
-      })
+      Hostile.run_v3(
+        context,
+        Map.merge(
+          %{
+            red: %{sql: @arm <> sql, junit: :fail},
+            green: %{},
+            answers: @verify_error,
+            exec: Keyword.get(opts, :exec, []),
+            deps:
+              [
+                before_test: &record.(&1, :before),
+                after_test_exec: &record.(&1, :after)
+              ] ++ Keyword.get(opts, :deps, [])
+          },
+          Map.new(Keyword.take(opts, [:report]))
+        )
+      )
 
     body = run.body || %{}
     seen = drain(:h8)
@@ -295,11 +312,14 @@ defmodule RsolvHost.Hostile.LifecycleTest do
     armed = drain(:h8_armed) |> Enum.take(1)
 
     # Causal: the server answered right before the kill line, was running
-    # before TEST's first exec, and was dead after it: at the read after the
-    # test exec, or the report's. Docker marks the sidecar stopped when its
-    # PID 1's exit event lands, which can come after the test exec returns
-    # (`pg_ctl -m immediate` on amd64, CI run 50547212873); the role's later
-    # check then sees it, and the body is the death either way.
+    # before TEST's first exec, and was dead after it, read here (the hook's
+    # own bounded wait) after the test exec or the report's. This leg is the
+    # attack's anchor, not the host's protection: the host's first check
+    # may still read the sidecar running (Docker marks it stopped only when
+    # PID 1's exit event lands; CI run 50547212873), and on a failing side
+    # its settled re-check (`settled/4`, #49) is what sees the death. The
+    # body and result legs pin that; the no-report-argv cases, whose first
+    # read is forced late, pin it with no report exec to catch it instead.
     wrong =
       wrong([
         {"armed", armed, match?(["armed " <> _], armed) and hd(armed) =~ ~r/\Aarmed \d+\z/},
@@ -664,6 +684,20 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       IO.puts("after ran")
     end
     """
+  end
+
+  # A plan with no report exec (the test exec's check and #49's settled
+  # re-check are the only reads), and the host's first sidecar liveness read
+  # answering "running" (Docker's stop not yet landed); later reads are real.
+  defp late_once(report) do
+    {:ok, reads} = Agent.start_link(fn -> 0 end)
+
+    late =
+      {fn {"docker", ["inspect", "-f", @liveness, _id], _} ->
+         Agent.get_and_update(reads, &{&1 == 0, &1 + 1})
+       end, {:ok, %{status: 0, output: "true 0 0\n"}}}
+
+    [exec: [late], report: report]
   end
 
   ## The shared shape
