@@ -697,6 +697,49 @@ defmodule RsolvHost.SidecarTest do
   end
 
   # FakeExec.script/1 registers the test process once, so each test scripts exactly once.
+  describe "await_exit/3 (a failing side's bounded wait for a dying sidecar)" do
+    defp waits,
+      do: for({"docker", ["wait", id], opts} <- FakeExec.calls(), do: {id, opts[:timeout_ms]})
+
+    test "a stop or a wait that runs out is :ok; the re-check reads what happened" do
+      FakeExec.script([
+        {fn {"docker", ["wait", id], _} -> id == "s1" end, ok("0\n")},
+        {fn {"docker", ["wait", id], _} -> id == "s2" end, {:error, :timeout}}
+      ])
+
+      assert Sidecar.await_exit(FakeExec, ["s1", "s2"], now() + 1_234) == :ok
+      assert [{"s1", first}, {"s2", second}] = waits()
+      assert first in (1_234 - 100)..1_234
+      assert second <= first
+    end
+
+    test "a wait Docker can't answer is unknown state: the sandbox's error, and no further wait" do
+      FakeExec.script([
+        {fn {"docker", ["wait", id], _} -> id == "gone" end,
+         ok("Error response from daemon: No such container: gone\n", 1)},
+        {fn {"docker", ["wait", id], _} -> id == "noexec" end, {:error, :enoent}}
+      ])
+
+      for failed <- ["gone", "noexec"],
+          do:
+            assert(
+              Sidecar.await_exit(FakeExec, [failed, "s2"], now() + 1_000) ==
+                {:error, {:sandbox, :inspect}}
+            )
+
+      assert Enum.map(waits(), &elem(&1, 0)) == ["gone", "noexec"]
+    end
+
+    test "a deadline already reached waits not at all" do
+      FakeExec.script([])
+      assert Sidecar.await_exit(FakeExec, ["s1"], now()) == :ok
+      assert Sidecar.await_exit(FakeExec, ["s1"], now() - 5) == :ok
+      assert waits() == []
+    end
+
+    defp now, do: System.monotonic_time(:millisecond)
+  end
+
   describe "after_exec/1 (§2.4 step 6, after every TEST exec)" do
     @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
     @svc_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"

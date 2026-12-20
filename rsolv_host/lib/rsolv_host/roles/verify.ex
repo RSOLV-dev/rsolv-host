@@ -969,22 +969,29 @@ defmodule RsolvHost.Roles.Verify do
     |> settled(ctx, sbx, deadline)
   end
 
-  # A failing side's result stands only once its sidecars are seen to outlive
-  # it. A test can start its sidecar's death and fail before the death lands:
-  # `pg_ctl stop -m immediate` kills the test's backend at once, while the
-  # postmaster (PID 1) is still exiting, and Docker reports the stop later
-  # still (H8a: ~33 ms after the host's check on CI). So `docker wait`, bounded
-  # by `@settle_ms`, returns as soon as a dying sidecar stops; then the check
-  # runs once more. A passing side doesn't wait: a death can't make it pass.
+  # Accidental sidecar deaths, not an adversarial guarantee. A test can stop
+  # its database and fail before Docker reports the stop: `pg_ctl stop -m
+  # immediate` kills the test's backend at once while the postmaster (PID 1)
+  # is still exiting (H8a: on CI, ~33 ms after the host's check read it
+  # running). So a failing side with sidecars waits, by `docker wait` and at
+  # most `@settle_ms` (clamped to its deadline), then checks once more. Test
+  # code that wants a RED needs no dead sidecar, and can delay a kill past
+  # any window: that DB-mediated forgery is RFC-151's accepted residual (D10),
+  # left to the behavioural gates. A passing side doesn't wait.
   defp settled({:ok, %{"exit_code" => 0, "timed_out" => false}} = passed, _ctx, _sbx, _deadline),
     do: passed
 
   defp settled({:ok, _failed} = result, %{test_side: side} = ctx, sbx, deadline) do
     ids = Sandbox.sidecar_ids(sbx)
-    Sidecar.await_exit(sbx.exec, ids, min(now() + @settle_ms, deadline))
 
-    %{exec: sbx.exec, test_id: sbx.ids.sandbox, sidecar_ids: ids, read: host_read(ctx)}
-    |> Sidecar.after_exec()
+    with :ok <- Sidecar.await_exit(sbx.exec, ids, min(now() + @settle_ms, deadline)) do
+      Sidecar.after_exec(%{
+        exec: sbx.exec,
+        test_id: sbx.ids.sandbox,
+        sidecar_ids: ids,
+        read: host_read(ctx)
+      })
+    end
     |> acted_on(result, side)
   end
 
