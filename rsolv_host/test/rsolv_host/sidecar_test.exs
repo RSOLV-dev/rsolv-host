@@ -697,6 +697,60 @@ defmodule RsolvHost.SidecarTest do
   end
 
   # FakeExec.script/1 registers the test process once, so each test scripts exactly once.
+  describe "await_exit/5 (a failing side's bounded wait for a dying sidecar)" do
+    defp waits,
+      do: for({"docker", ["wait", id], opts} <- FakeExec.calls(), do: {id, opts[:timeout_ms]})
+
+    # A clock reading `times` in turn (ms), so every bound is exact.
+    defp clock(times) do
+      {:ok, agent} = Agent.start_link(fn -> times end)
+      fn -> Agent.get_and_update(agent, fn [t | rest] -> {t, rest} end) end
+    end
+
+    test "each wait gets what's left of min(bound, deadline - now): the bound when the deadline is far" do
+      FakeExec.script([
+        {fn {"docker", ["wait", id], _} -> id == "s1" end, ok("0\n")},
+        {fn {"docker", ["wait", id], _} -> id == "s2" end, {:error, :timeout}}
+      ])
+
+      assert Sidecar.await_exit(FakeExec, ["s1", "s2"], 2_000, 60_000, clock([1_000, 1_300])) ==
+               :ok
+
+      assert waits() == [{"s1", 2_000}, {"s2", 1_700}]
+    end
+
+    test "the deadline when it is nearer than the bound" do
+      FakeExec.script([{fn {"docker", ["wait", _], _} -> true end, ok("0\n")}])
+      assert Sidecar.await_exit(FakeExec, ["s1"], 2_000, 2_234, clock([1_000])) == :ok
+      assert waits() == [{"s1", 1_234}]
+    end
+
+    test "a deadline already reached, or a bound used up, waits not at all" do
+      FakeExec.script([{fn {"docker", ["wait", _], _} -> true end, ok("0\n")}])
+      assert Sidecar.await_exit(FakeExec, ["s1"], 2_000, 1_000, clock([1_000])) == :ok
+      assert Sidecar.await_exit(FakeExec, ["s1"], 2_000, 995, clock([1_000])) == :ok
+      assert Sidecar.await_exit(FakeExec, ["s1", "s2"], 2_000, 60_000, clock([0, 2_000])) == :ok
+      assert waits() == [{"s1", 2_000}]
+    end
+
+    test "a wait Docker can't answer is unknown state: the sandbox's error, and no further wait" do
+      FakeExec.script([
+        {fn {"docker", ["wait", id], _} -> id == "gone" end,
+         ok("Error response from daemon: No such container: gone\n", 1)},
+        {fn {"docker", ["wait", id], _} -> id == "noexec" end, {:error, :enoent}}
+      ])
+
+      for failed <- ["gone", "noexec"],
+          do:
+            assert(
+              Sidecar.await_exit(FakeExec, [failed, "s2"], 2_000, 60_000, clock([0, 0])) ==
+                {:error, {:sandbox, :inspect}}
+            )
+
+      assert waits() == [{"gone", 2_000}, {"noexec", 2_000}]
+    end
+  end
+
   describe "after_exec/1 (§2.4 step 6, after every TEST exec)" do
     @test_format "{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}"
     @svc_format "{{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}"

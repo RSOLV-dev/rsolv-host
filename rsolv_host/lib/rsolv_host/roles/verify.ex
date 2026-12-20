@@ -109,6 +109,8 @@ defmodule RsolvHost.Roles.Verify do
   @bootstrap_max_bytes 1024 * 1024
   @prepare_timeout_ms 300_000
   @report_timeout_ms 60_000
+  # How long a failing side waits for a sidecar to finish dying (`settled/4`).
+  @settle_ms 2_000
   # ponytail: a step whose output passes its cap is killed (8 MiB of install
   # log, 16 MiB of test output). Raise with evidence.
   @step_max_bytes 8 * 1024 * 1024
@@ -964,7 +966,36 @@ defmodule RsolvHost.Roles.Verify do
       {:error, reason} ->
         {:verify_error, "sandbox", {:sandbox, reason}}
     end
+    |> settled(ctx, sbx, deadline)
   end
+
+  # Accidental sidecar deaths, not an adversarial guarantee. A test can stop
+  # its database and fail before Docker reports the stop: `pg_ctl stop -m
+  # immediate` kills the test's backend at once while the postmaster (PID 1)
+  # is still exiting (H8a: on CI, ~33 ms after the host's check read it
+  # running). So a failing side with sidecars waits, by `docker wait` and at
+  # most `@settle_ms` (clamped to its deadline), then checks once more. Test
+  # code that wants a RED needs no dead sidecar, and can delay a kill past
+  # any window: that DB-mediated forgery is RFC-151's accepted residual (D10),
+  # left to the behavioural gates. A passing side doesn't wait.
+  defp settled({:ok, %{"exit_code" => 0, "timed_out" => false}} = passed, _ctx, _sbx, _deadline),
+    do: passed
+
+  defp settled({:ok, _failed} = result, %{test_side: side} = ctx, sbx, deadline) do
+    ids = Sandbox.sidecar_ids(sbx)
+
+    with :ok <- Sidecar.await_exit(sbx.exec, ids, @settle_ms, deadline) do
+      Sidecar.after_exec(%{
+        exec: sbx.exec,
+        test_id: sbx.ids.sandbox,
+        sidecar_ids: ids,
+        read: host_read(ctx)
+      })
+    end
+    |> acted_on(result, side)
+  end
+
+  defp settled(result, _ctx, _sbx, _deadline), do: result
 
   defp side_result(status, timed_out, report),
     do: %{"exit_code" => status, "timed_out" => timed_out, "report" => Base.encode64(report)}
@@ -1005,15 +1036,14 @@ defmodule RsolvHost.Roles.Verify do
       })
 
     after_test_exec_hook(ctx, sbx, step, check)
-
-    case check do
-      :ok -> result
-      {:died, why} -> {:verify_error, "sandbox_died_" <> side, why}
-      {:error, reason} -> {:verify_error, "sandbox", reason}
-    end
+    acted_on(check, result, side)
   end
 
   defp checked(result, _ctx, _sbx, _step), do: result
+
+  defp acted_on(:ok, result, _side), do: result
+  defp acted_on({:died, why}, _result, side), do: {:verify_error, "sandbox_died_" <> side, why}
+  defp acted_on({:error, reason}, _result, _side), do: {:verify_error, "sandbox", reason}
 
   defp timed_out({:ok, %{status: status}}, true) when status in @timeout_statuses,
     do: {:timed_out, status}
