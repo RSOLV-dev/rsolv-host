@@ -154,11 +154,16 @@ configuration), and removes every `LD_*` variable and `EMU`, so the caller's env
 add VM flags, load a library into the VM or pick another emulator. `scripts/smoke.sh` tries
 each of these against the real binary. Its wrapper is patched too
 (`rsolv_host/patches/burrito-atomic-install.patch`): it refuses an install directory outside
-`$RUNNER_TEMP` (exit 2) before it writes anything, and the first run extracts into a private
-directory (random name, created exclusively, mode 0700) and renames it into place, so
-concurrent first runs all start and none rewrites a file another run's VM is reading. A run
-also removes the private directories that killed first runs left behind, and rebuilds an
-install that has no `_metadata.json`.
+`$RUNNER_TEMP` (exit 2) before it writes anything, comparing real paths, and refuses an
+install directory that is itself a symlink. The first run extracts into a private directory
+(random name, created exclusively, mode 0700) and renames it into place, so concurrent first
+runs all start and none rewrites a file another run's VM is reading. A run also removes the
+private directories that killed first runs left behind, and rebuilds an install that has no
+`_metadata.json`. Both coordinate through `flock` on the install directory: first runs hold
+it shared, cleanup and rebuilds exclusively. `flock` is reliable on local file systems only,
+not NFS or CIFS, so the install directory belongs on local disk (`$RUNNER_TEMP` is). A steady
+stream of first runs holding it shared can postpone a rebuild indefinitely; cleanup never
+waits (it skips when the lock is taken).
 
 ```bash
 cd rsolv_host

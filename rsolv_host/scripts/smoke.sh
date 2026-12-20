@@ -86,6 +86,19 @@ rc=$(run "$outside" version); left=$(find "$outside" -mindepth 1 -print -quit); 
 [ -z "$left" ] || fail "install dir outside RUNNER_TEMP: extracted into it before refusing ($left)"
 grep -q "::error title=RSOLV configuration::Set RSOLV_HOST_INSTALL_DIR" "$work/out" || fail "install dir outside RUNNER_TEMP: no annotation: $(cat "$work/out")"
 ok "install dir outside RUNNER_TEMP: exit 2, refused before anything was extracted"
+#    The check is on real paths: a symlink in $RUNNER_TEMP to a directory outside
+#    it is refused, as the install dir and as a component of it.
+outside=$(mktemp -d); ln -s "$outside" "$RUNNER_TEMP/link"
+for dir in "$RUNNER_TEMP/link" "$RUNNER_TEMP/link/sub"; do
+  rc=$(run "$dir" version); left=$(find "$outside" -mindepth 1 -print -quit)
+  [ "$rc" = 2 ] && [ -z "$left" ] || fail "install dir $dir (a symlink out of RUNNER_TEMP): exit $rc, extracted: ${left:-nothing}"
+done
+#    and so is an install dir that is itself a symlink, even to inside it.
+mkdir "$RUNNER_TEMP/real"; ln -s "$RUNNER_TEMP/real" "$RUNNER_TEMP/alias"
+rc=$(run "$RUNNER_TEMP/alias" version); left=$(find "$RUNNER_TEMP/real" -mindepth 1 -print -quit)
+[ "$rc" = 2 ] && [ -z "$left" ] || fail "install dir that is a symlink: exit $rc, extracted: ${left:-nothing}"
+rm -rf "$outside" "$RUNNER_TEMP/link" "$RUNNER_TEMP/alias" "$RUNNER_TEMP/real"
+ok "install dir through a symlink (out of RUNNER_TEMP, or itself one): exit 2, nothing extracted"
 
 # 4. selftest (offline, then online against the allowlisted names).
 [ "$(run "$install" selftest)" = 0 ] || { cat "$work/out"; fail "selftest"; }
@@ -229,4 +242,32 @@ rm "$crash_root/_metadata.json"; : >"$(find "$crash_root" -name io_lib.beam -pri
 leftovers=$(find "$crash" -mindepth 1 -maxdepth 1 ! -name .burrito)
 [ -z "$leftovers" ] || fail "recovery: rebuilding left $leftovers"
 ok "recovery: an install with no _metadata.json (and an empty io_lib.beam) was rebuilt; tree identical, nothing left over"
+#    The rebuild swaps a shared lock for an exclusive one, and in between a
+#    sweep may remove the run's private directory. Forced here: this shell holds
+#    the lock shared, so the run extracts, finds the install corrupt and waits
+#    for the exclusive lock; its private directory is removed (as a sweep
+#    would), then the lock is released.
+rm "$crash_root/_metadata.json"
+exec 9<"$crash"; flock -s 9
+(
+  rc=0
+  cd "$work" && RSOLV_HOST_INSTALL_DIR=$crash bounded "$bin" version >"$work/gap.out" 2>&1 || rc=$?
+  code "$rc" >"$work/gap.rc"
+) 9<&- &
+gap=$!
+for _ in $(seq 1 600); do
+  [ -n "$(find "$crash" -mindepth 2 -maxdepth 2 -path '*/.burrito.partial-*/_metadata.json' -print -quit)" ] && break
+  sleep 0.1
+done
+[ -n "$(find "$crash" -mindepth 2 -maxdepth 2 -path '*/.burrito.partial-*/_metadata.json' -print -quit)" ] || fail "recovery gap: the run never finished extracting"
+sleep 2
+kill -0 "$gap" 2>/dev/null || { cat "$work/gap.out"; fail "recovery gap: the run didn't wait for the exclusive lock"; }
+find "$crash" -mindepth 1 -maxdepth 1 -name '.burrito.partial-*' -exec rm -rf {} +
+flock -u 9; exec 9<&-
+wait "$gap"
+[ "$(cat "$work/gap.rc")" = 0 ] || { cat "$work/gap.out"; fail "recovery gap: exit $(cat "$work/gap.rc") after its private directory was removed"; }
+[ -s "$crash_root/_metadata.json" ] && [ "$(tree_digest "$crash_root")" = "$ref" ] || fail "recovery gap: the install wasn't rebuilt"
+leftovers=$(find "$crash" -mindepth 1 -maxdepth 1 ! -name .burrito)
+[ -z "$leftovers" ] || fail "recovery gap: left $leftovers"
+ok "recovery: a rebuild whose private directory was removed while it waited for the exclusive lock still rebuilt the install, exit 0"
 echo "smoke: all checks passed"

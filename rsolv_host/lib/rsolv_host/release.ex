@@ -62,7 +62,7 @@ defmodule RsolvHost.Release do
        "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"},
       {"wrapper.zig", "burrito-atomic-install.patch",
        "17b3b57de52c0c4f7c96405f1c216c5b69bee5635488e02353dbf4e025eb4b35",
-       "184dfb37e671fbec9b2ff3f772ca7e8ad7c5a6bba009edaa2288b618a519669d"}
+       "fd23b1a8ce9eac02e861d851f8411e43585f35e610fcb5dbaef9d46282411948"}
     ]
     @patch_dir Path.expand("../../patches", __DIR__)
     for {_file, patch, _upstream, _patched} <- @patches,

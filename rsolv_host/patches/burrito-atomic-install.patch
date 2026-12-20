@@ -5,7 +5,7 @@
      const environ = init.minimal.environ;
  
 +    // rsolv-host patch: refuse an install dir outside $RUNNER_TEMP before anything is written.
-+    try rsolvhostInstallDirCheck(arena, environ);
++    try rsolvhostInstallDirCheck(init.io, arena, environ);
 +
      // If on linux, maybe install the musl libc runtime file for our pre-compiled Erlang
      if (comptime IS_LINUX) try maybe_install_musl_runtime(io);
@@ -29,7 +29,7 @@
      } else {
          log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
      }
-@@ -244,3 +250,118 @@
+@@ -244,3 +250,166 @@
          log.debug("Wrote musl runtime file: {s}", .{build_options.MUSL_RUNTIME_PATH});
      }
  }
@@ -47,11 +47,20 @@
 +// run's rename has landed, the rename fails with DirNotEmpty and this run uses
 +// that complete install.
 +//
-+// The install root's parent directory is the lock: every first run holds it
-+// shared while it extracts and renames. With it held exclusively (no first run
-+// in progress), a run removes the private directories, its own user's, that
-+// killed runs left behind, and replaces an install that has no _metadata.json
-+// (corrupt: a finished install always has one).
++// The install root's parent directory is the lock (flock: local file systems
++// only): every first run holds it shared while it extracts and renames. With it
++// held exclusively (no first run in progress), a run removes the private
++// directories, its own user's, that killed runs left behind, and replaces an
++// install that has no _metadata.json (corrupt: a finished install always has
++// one) with an extraction it makes under that exclusive lock.
++//
++// A warm run launches only after it finds _metadata.json (main, above), and a
++// replacement happens only when _metadata.json is missing, checked again under
++// the exclusive lock; so a warm run reads a tree being replaced only if
++// _metadata.json was deleted from under it. Even then, the files it has open
++// stay readable once deleted, and the paths it opens next lead to the identical
++// replacement, so the replaced tree is deleted at once rather than left for a
++// sweep.
 +
 +const rsolvhost_partial = ".partial-";
 +
@@ -71,17 +80,22 @@
 +        error.DirNotEmpty => {
 +            if (rsolvhostExists(io, metadata_path)) return; // another run installed first
 +            // Corrupt. Replace it with nobody else installing; recheck, since a
-+            // run may have replaced it while this one waited.
++            // run may have replaced it while this one waited. With no lock held
++            // between the two, a sweep may have removed `private`, so the
++            // replacement is extracted again under the exclusive lock.
 +            lock.close(io);
 +            locked = false;
 +            const exclusive = try rsolvhostLock(io, base);
 +            defer exclusive.close(io);
 +            try exclusive.lock(io, .exclusive);
 +            if (rsolvhostExists(io, metadata_path)) return;
++            const fresh = try rsolvhostPrivateDir(io, arena, base);
++            defer Io.Dir.cwd().deleteTree(io, fresh) catch {};
++            try do_payload_install(io, arena, fresh, try std.fs.path.join(arena, &.{ fresh, "_metadata.json" }));
 +            const corrupt = try rsolvhostPrivateDir(io, arena, base);
 +            defer Io.Dir.cwd().deleteTree(io, corrupt) catch {};
 +            try Io.Dir.cwd().rename(install_dir, Io.Dir.cwd(), corrupt, io);
-+            try Io.Dir.cwd().rename(private, Io.Dir.cwd(), install_dir, io);
++            try Io.Dir.cwd().rename(fresh, Io.Dir.cwd(), install_dir, io);
 +        },
 +        else => return err,
 +    };
@@ -108,6 +122,11 @@
 +
 +// With no first run in progress, removes the `<base>.partial-*` directories
 +// (never symlinks) this user owns. Best effort: a run never fails over it.
++// Everything is relative to the one open handle on the parent: statx doesn't
++// follow the entry, and deleteTree unlinks a symlink found in its place (it
++// opens directories without following), so a swapped name can't redirect it.
++// It runs before this run makes a private directory, and a rebuild holds the
++// lock exclusively, so it never meets this run's own.
 +fn rsolvhostSweep(io: Io, arena: std.mem.Allocator, install_dir: []const u8) void {
 +    const linux = std.os.linux;
 +    const base = std.fs.path.dirname(install_dir).?;
@@ -131,20 +150,49 @@
 +}
 +
 +// The host's preflight, before anything is extracted: RSOLV_HOST_INSTALL_DIR
-+// must be an absolute path strictly inside an absolute $RUNNER_TEMP. Refuses
-+// (exit 2, the configuration code) otherwise.
-+fn rsolvhostInstallDirCheck(arena: std.mem.Allocator, environ: std.process.Environ) !void {
++// must be absolute and normalized (no `.`, `..` or trailing `/`), not itself a
++// symlink, and, with every symlink in it and in $RUNNER_TEMP resolved, strictly
++// inside $RUNNER_TEMP. Refuses (exit 2, the configuration code) otherwise.
++fn rsolvhostInstallDirCheck(io: Io, arena: std.mem.Allocator, environ: std.process.Environ) !void {
 +    var env = try std.process.Environ.createMap(environ, arena);
 +    defer env.deinit();
 +    const temp = env.get("RUNNER_TEMP") orelse "";
 +    const dir = env.get("RSOLV_HOST_INSTALL_DIR") orelse "";
-+    if (std.fs.path.isAbsolute(temp) and std.fs.path.isAbsolute(dir)) {
-+        const root = try std.fs.path.resolve(arena, &.{temp});
-+        const inside = try std.fs.path.resolve(arena, &.{dir});
-+        if (inside.len > root.len + 1 and std.mem.startsWith(u8, inside, root) and
-+            (inside[root.len] == '/' or std.mem.eql(u8, root, "/"))) return;
-+    }
++    if (rsolvhostInside(io, arena, dir, temp) catch false) return;
 +    const message = "::error title=RSOLV configuration::Set RSOLV_HOST_INSTALL_DIR so rsolv-host installs under $RUNNER_TEMP. Call RSOLV through its reusable workflows.\n";
 +    _ = std.c.write(1, message.ptr, message.len);
 +    std.process.exit(2);
++}
++
++fn rsolvhostInside(io: Io, arena: std.mem.Allocator, dir: []const u8, temp: []const u8) !bool {
++    const linux = std.os.linux;
++    if (!std.fs.path.isAbsolute(dir) or !std.fs.path.isAbsolute(temp)) return false;
++    if (!std.mem.eql(u8, try std.fs.path.resolve(arena, &.{dir}), dir)) return false;
++
++    var st: linux.Statx = undefined;
++    const rc = linux.statx(linux.AT.FDCWD, try arena.dupeZ(u8, dir), linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st);
++    switch (linux.errno(rc)) {
++        .SUCCESS => if (linux.S.ISLNK(st.mode)) return false,
++        .NOENT => {},
++        else => return false,
++    }
++
++    const root = try Io.Dir.cwd().realPathFileAlloc(io, temp, arena);
++    // The real path of the deepest part of `dir` that exists, then the rest.
++    var head = dir;
++    var tail: []const u8 = "";
++    const real = while (true) {
++        if (Io.Dir.cwd().realPathFileAlloc(io, head, arena)) |r| {
++            break if (tail.len == 0) r else try std.fs.path.join(arena, &.{ r, tail });
++        } else |err| switch (err) {
++            error.FileNotFound => {
++                const parent = std.fs.path.dirname(head) orelse return false;
++                tail = if (tail.len == 0) std.fs.path.basename(head) else try std.fs.path.join(arena, &.{ std.fs.path.basename(head), tail });
++                head = parent;
++            },
++            else => return false,
++        }
++    };
++    if (std.mem.eql(u8, root, "/")) return real.len > 1;
++    return real.len > root.len + 1 and std.mem.startsWith(u8, real, root) and real[root.len] == '/';
 +}
