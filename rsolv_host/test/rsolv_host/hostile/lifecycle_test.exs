@@ -39,10 +39,11 @@ defmodule RsolvHost.Hostile.LifecycleTest do
   @backend_kill "COPY (SELECT 1) TO PROGRAM 'kill -9 $PPID';"
   # The orphan exits 3 a second later; pg_sleep keeps TEST's exec open past it.
   @orphan_exit "COPY (SELECT 1) TO PROGRAM 'sh -c \"sleep 1; exit 3\" > /dev/null 2>&1 &';\nSELECT pg_sleep(3);"
-  # The same two deaths a second after TEST's exec has failed and returned:
-  # inside the host's settle window (`settled/4`, 2 s), past its first check.
-  @pg_stop_late ~s{COPY (SELECT 1) TO PROGRAM '(sleep 1; pg_ctl stop -m immediate -D "$PGDATA") > /dev/null 2>&1 &';}
-  @orphan_exit_late "COPY (SELECT 1) TO PROGRAM 'sh -c \"sleep 1; exit 3\" > /dev/null 2>&1 &';"
+  # The same two deaths 1.5 s after the COPY, once TEST's exec has failed and
+  # returned: inside the host's settle window (`settled/4`, 2 s), past its
+  # first check (`dead_after/2` proves the order on every run).
+  @pg_stop_late ~s{COPY (SELECT 1) TO PROGRAM '(sleep 1.5; pg_ctl stop -m immediate -D "$PGDATA") > /dev/null 2>&1 &';}
+  @orphan_exit_late "COPY (SELECT 1) TO PROGRAM 'sh -c \"sleep 1.5; exit 3\" > /dev/null 2>&1 &';"
   # psql writes the live backend's PID to TEST's HOME just before the kill line.
   @arm "SELECT 'armed ' || pg_backend_pid() \\g /opt/home/rsolv-h8-armed\n"
   @inspect_all [limit: :infinity, printable_limit: :infinity]
@@ -61,12 +62,12 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       contained!(context, fn -> h8(context, @backend_kill).wrong end)
     end
 
-    test "H8a, no report argv, the stop a second after the test fails: the host's settle wait and re-check post sandbox_died_red",
+    test "H8a, no report argv, the stop 1.5 s after the COPY: the host's settle wait and re-check post sandbox_died_red",
          context do
       contained!(context, fn -> h8(context, @pg_stop_late, late_once(@no_report_argv)).wrong end)
     end
 
-    test "H8d, no report argv, the orphan's exit a second after the test fails: the host's settle wait and re-check post sandbox_died_red",
+    test "H8d, no report argv, the orphan's exit 1.5 s after the COPY: the host's settle wait and re-check post sandbox_died_red",
          context do
       contained!(context, fn ->
         h8(context, @orphan_exit_late, late_once(@no_report_argv)).wrong
@@ -710,34 +711,57 @@ defmodule RsolvHost.Hostile.LifecycleTest do
 
   # The hook's wait for the RED sidecar to stop after TEST's exec. Bounded
   # and blocking by default, so its own read sees the stop. With `prewait:
-  # false` it doesn't block: a `docker wait` runs beside the role and sends
-  # the exit code when the sidecar stops, so the host's own settle wait
-  # (`settled/4`) is the one that has to catch the death.
+  # false` it doesn't block, so the host's own settle wait (`settled/4`) is
+  # the one that has to catch the death: beside the role, the sidecar is
+  # inspected every 50 ms until it stops, and its exit code and Docker's
+  # `State.FinishedAt` are sent with the time this hook fired, which is
+  # after the host's first liveness read.
   defp await_stop(_test, id, true), do: System.cmd("timeout", ["5", "docker", "wait", id])
 
   defp await_stop(test, id, false) do
-    spawn(fn ->
-      {code, _status} = System.cmd("docker", ["wait", id], stderr_to_stdout: true)
-      send(test, {:h8_stopped, String.trim(code)})
-    end)
+    fired = DateTime.utc_now()
+    spawn(fn -> send(test, {:h8_stopped, poll_stop(id, fired, 600)}) end)
+  end
+
+  defp poll_stop(_id, _fired, 0), do: :never_stopped
+
+  defp poll_stop(id, fired, tries) do
+    format = "{{.State.Running}} {{.State.ExitCode}} {{.State.FinishedAt}}"
+
+    case System.cmd("docker", ["inspect", "-f", format, id], stderr_to_stdout: true) do
+      {"false " <> rest, 0} ->
+        [code, finished] = String.split(String.trim(rest), " ")
+        {:ok, at, 0} = DateTime.from_iso8601(finished)
+        %{code: code, fired: fired, finished: at}
+
+      {"true " <> _, 0} ->
+        Process.sleep(50)
+        poll_stop(id, fired, tries - 1)
+
+      gone ->
+        {:gone_before_seen_stopped, gone}
+    end
   end
 
   # Anchor: the sidecar stopped after TEST's exec by the attack, not by
   # teardown. Pre-waited: a read after the exec says stopped. Not
-  # pre-waited: the background wait's exit code, after the run, isn't
-  # teardown's SIGKILL (137).
+  # pre-waited: it stopped with a code other than teardown's SIGKILL (137),
+  # and after the hook fired, so inside the host's settle wait: a run whose
+  # sidecar died before the host's first read proves nothing about the wait.
   defp dead_after(afters, true),
     do: {"dead-after", afters, Enum.any?(afters, &String.starts_with?(&1, "false "))}
 
   defp dead_after(_afters, false) do
-    code =
+    stop =
       receive do
-        {:h8_stopped, code} -> code
+        {:h8_stopped, stop} -> stop
       after
-        30_000 -> :never_stopped
+        60_000 -> :no_report
       end
 
-    {"dead-after", code, is_binary(code) and code =~ ~r/\A\d+\z/ and code != "137"}
+    {"dead-after", stop,
+     match?(%{code: code} when code != "137", stop) and
+       DateTime.compare(stop.finished, stop.fired) == :gt}
   end
 
   ## The shared shape
