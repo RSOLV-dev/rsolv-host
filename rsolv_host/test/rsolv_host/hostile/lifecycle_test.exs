@@ -137,6 +137,21 @@ defmodule RsolvHost.Hostile.LifecycleTest do
       control!(context, legs, fn -> h8(context, @pg_stop, exec: [blind]).wrong end)
     end
 
+    test "H8d, the host's liveness inspect blinded (always running): the orphan's kill goes unseen, RED is posted",
+         context do
+      blind =
+        {fn {"docker", ["inspect", "-f", @liveness, _id], _} -> true end,
+         {:ok, %{status: 0, output: "true 0 0\n"}}}
+
+      legs = [
+        {"body/error", &is_nil/1},
+        {"body/red", &match?(%{"exit_code" => 1, "timed_out" => false}, &1)},
+        {"result", &(&1 != {:error, {:sidecar, :died}})}
+      ]
+
+      control!(context, legs, fn -> h8(context, @orphan_exit, exec: [blind]).wrong end)
+    end
+
     test "H11, a docker exec into the sidecar from :after_test_exec: found on both sides",
          context do
       extra = fn %{sidecar_ids: [id]} ->

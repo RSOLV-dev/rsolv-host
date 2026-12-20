@@ -396,7 +396,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
   defp sampler(test) do
     fn
       %{side: "red", test_id: t, sidecar_ids: [s]} ->
-        dirs = {cgroup_dir(t), cgroup_dir(s), docker!(["inspect", "-f", "{{.State.Pid}}", s])}
+        dirs = {cgroup_dir(t), cgroup_dir(s), s}
         send(test, {:h20_sampler, spawn(fn -> sample(test, dirs, []) end)})
         :ok
 
@@ -405,7 +405,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
     end
   end
 
-  defp sample(test, {t, s, pid} = dirs, acc) do
+  defp sample(test, {t, s, sidecar} = dirs, acc) do
     receive do
       :stop -> send(test, {:h20_samples, Enum.reverse(acc)})
     after
@@ -413,7 +413,7 @@ defmodule RsolvHost.Hostile.ResourceTest do
         row = %{
           test_memory: cgroup_int(t, "memory.current"),
           sidecar_memory: cgroup_int(s, "memory.current"),
-          sidecar_tmpfs: tmpfs_used(pid),
+          sidecar_tmpfs: tmpfs_used(sidecar),
           sidecar_pids: cgroup_int(s, "pids.current"),
           sidecar_events: {cgroup_text(s, "memory.events"), cgroup_text(s, "pids.events")}
         }
@@ -453,13 +453,17 @@ defmodule RsolvHost.Hostile.ResourceTest do
 
   # The sidecar's data tmpfs, used bytes, by df in its mount namespace (as
   # root, from the host: no docker exec); nil once it has gone.
-  defp tmpfs_used(pid) do
+  defp tmpfs_used(id) do
+    # PID 1 read per sample, and read again after df: the same running PID
+    # both times, so a reused PID can't point df at another mount namespace.
+    "true " <> pid = running = docker!(["inspect", "-f", "{{.State.Running}} {{.State.Pid}}", id])
     out = Hostile.root!(["nsenter", "-t", pid, "-m", "df", "-k", "--output=used", @pgdata_mount])
+    ^running = docker!(["inspect", "-f", "{{.State.Running}} {{.State.Pid}}", id])
     # df warns (no /etc/mtab in the container); the count is the last line.
     [kib] = Regex.run(~r/^\s*(\d+)\s*\z/m, out, capture: :all_but_first)
     String.to_integer(kib) * 1024
   rescue
-    _gone -> nil
+    _gone_or_moved -> nil
   end
 
   # H24a: TEST's shell runs node, which fills four 1 GiB buffers (past
