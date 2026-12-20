@@ -18,10 +18,23 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 # Every run of the binary is bounded: a hung VM is killed (with its process
 # group) after $limit seconds and reported as "hung", never left to the job timeout.
+# `timeout -s KILL` exits 137 when it fires, as it does when anything else
+# SIGKILLs the command (the OOM killer), so only a 137 at the limit is a hang;
+# bounded() reports that one as 124, timeout's own status for "timed out".
 limit=120
-bounded() { timeout -s KILL "$limit" "$@"; }
-# code <exit status>: the status, or "hung" when bounded() killed the run
-code() { if [ "$1" = 137 ]; then echo hung; else echo "$1"; fi; }
+bounded() {
+  local start=$SECONDS rc=0
+  timeout -s KILL "$limit" "$@" || rc=$?
+  if [ "$rc" = 137 ] && [ $((SECONDS - start)) -ge "$limit" ]; then return 124; fi
+  return "$rc"
+}
+# code <exit status>: the status, or "hung" when bounded() timed the run out
+code() { if [ "$1" = 124 ]; then echo hung; else echo "$1"; fi; }
+# status <command...>: the command's exit status, through code()
+status() { local rc=0; "$@" || rc=$?; code "$rc"; }
+[ "$(limit=1 status bounded sleep 5)" = hung ] || fail "control: a run past the limit isn't reported hung"
+[ "$(status bounded sh -c 'kill -KILL $$')" = 137 ] || fail "control: a SIGKILL inside the limit is reported hung"
+ok "controls: a run past the limit is 'hung'; a SIGKILL before it (an OOM kill) is 137"
 # run <install-dir> <args...>: runs the binary from a scratch cwd, prints its exit code
 run() {
   local dir=$1 rc=0; shift
@@ -65,11 +78,14 @@ needed=$(readelf -d "$crypto" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | t
 case $needed in *libcrypto* | *libssl*) fail "crypto.so links a system OpenSSL: $needed" ;; esac
 ok "crypto.so needs only: $needed(OpenSSL is static)"
 
-# 3. Preflight: an install dir outside $RUNNER_TEMP is refused (exit 2).
+# 3. Preflight: an install dir outside $RUNNER_TEMP is refused (exit 2) by the
+#    wrapper, before it extracts anything there.
 outside=$(mktemp -d)
-rc=$(run "$outside" version); rm -rf "$outside"
+rc=$(run "$outside" version); left=$(find "$outside" -mindepth 1 -print -quit); rm -rf "$outside"
 [ "$rc" = 2 ] || fail "install dir outside RUNNER_TEMP: exit $rc"
-ok "install dir outside RUNNER_TEMP: exit 2"
+[ -z "$left" ] || fail "install dir outside RUNNER_TEMP: extracted into it before refusing ($left)"
+grep -q "::error title=RSOLV configuration::Set RSOLV_HOST_INSTALL_DIR" "$work/out" || fail "install dir outside RUNNER_TEMP: no annotation: $(cat "$work/out")"
+ok "install dir outside RUNNER_TEMP: exit 2, refused before anything was extracted"
 
 # 4. selftest (offline, then online against the allowlisted names).
 [ "$(run "$install" selftest)" = 0 ] || { cat "$work/out"; fail "selftest"; }
@@ -186,4 +202,31 @@ for round in 1 2 3; do
   [ -z "$leftovers" ] || fail "race round $round left extraction directories: $leftovers"
   ok "race round $round: 4 concurrent cold runs exited [$codes]; warm run 0; tree identical to a serial extraction"
 done
+# 7. Recovery. A first run killed mid-extraction leaves only its private
+#    directory, which the next run removes; an install with no _metadata.json
+#    (corrupt) is rebuilt the same atomic way. A planted symlink named like a
+#    private directory is neither followed nor removed.
+crash="$RUNNER_TEMP/crash"
+(cd "$work" && RSOLV_HOST_INSTALL_DIR=$crash exec "$bin" version >/dev/null 2>&1) & pid=$!
+for _ in $(seq 1 200); do
+  [ -n "$(find "$crash" -maxdepth 1 -name '.burrito.partial-*' -print -quit 2>/dev/null)" ] && break
+  sleep 0.01
+done
+kill -KILL "$pid"; wait "$pid" 2>/dev/null || true
+stale=$(find "$crash" -mindepth 1 -maxdepth 1 -name '.burrito.partial-*')
+[ -n "$stale" ] || fail "recovery: the killed first run left no private directory to recover from"
+mkdir "$work/decoy"; touch "$work/decoy/keep"; ln -s "$work/decoy" "$crash/.burrito.partial-decoy"
+[ "$(run "$crash" version)" = 0 ] || { cat "$work/out"; fail "recovery: the run after a killed first run"; }
+for dir in $stale; do [ ! -e "$dir" ] || fail "recovery: $dir was left behind"; done
+[ -L "$crash/.burrito.partial-decoy" ] && [ -e "$work/decoy/keep" ] || fail "recovery: the planted symlink or its target was touched"
+rm "$crash/.burrito.partial-decoy"
+crash_root=$(find "$crash/.burrito" -mindepth 1 -maxdepth 1 -type d -print -quit)
+[ "$(tree_digest "$crash_root")" = "$ref" ] || fail "recovery: the tree after a killed first run differs"
+ok "recovery: a first run killed mid-extraction left $(echo "$stale" | wc -w) private directory; the next run removed it, extracted, exited 0"
+rm "$crash_root/_metadata.json"; : >"$(find "$crash_root" -name io_lib.beam -print -quit)"
+[ "$(run "$crash" version)" = 0 ] || { cat "$work/out"; fail "recovery: the run over an install with no metadata"; }
+[ -s "$crash_root/_metadata.json" ] && [ "$(tree_digest "$crash_root")" = "$ref" ] || fail "recovery: the install with no metadata wasn't rebuilt"
+leftovers=$(find "$crash" -mindepth 1 -maxdepth 1 ! -name .burrito)
+[ -z "$leftovers" ] || fail "recovery: rebuilding left $leftovers"
+ok "recovery: an install with no _metadata.json (and an empty io_lib.beam) was rebuilt; tree identical, nothing left over"
 echo "smoke: all checks passed"

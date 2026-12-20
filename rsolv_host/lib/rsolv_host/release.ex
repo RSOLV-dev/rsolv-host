@@ -41,9 +41,13 @@ defmodule RsolvHost.Release do
         launcher refuses `ERL_*FLAGS`, `ERL_LIBS` and `ERL_COMPILER_OPTIONS`
         (exit 2) and removes every `LD_*` variable and `EMU` before it starts
         `erlexec`.
-      * `patches/burrito-atomic-install.patch` (`src/wrapper.zig`): the first
-        run extracts into a directory of its own and renames it into place, so
-        concurrent first runs never rewrite a file another run's VM is reading.
+      * `patches/burrito-atomic-install.patch` (`src/wrapper.zig`): refuses an
+        install dir outside `$RUNNER_TEMP` (exit 2) before writing anything;
+        the first run extracts into a private directory (random name, created
+        exclusively, 0700) and renames it into place, so concurrent first runs
+        never rewrite a file another run's VM is reading; and a run removes
+        what killed first runs left behind and rebuilds an install with no
+        `_metadata.json`.
 
     Each file must hash to Burrito 1.6.0's (then it's patched) or to the
     patched result; anything else stops the build.
@@ -58,7 +62,7 @@ defmodule RsolvHost.Release do
        "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070"},
       {"wrapper.zig", "burrito-atomic-install.patch",
        "17b3b57de52c0c4f7c96405f1c216c5b69bee5635488e02353dbf4e025eb4b35",
-       "3542060594a06d0c4b9ba23ec1a980f6ab1fa4dcc4ca7fef10c996e9d432bdbc"}
+       "184dfb37e671fbec9b2ff3f772ca7e8ad7c5a6bba009edaa2288b618a519669d"}
     ]
     @patch_dir Path.expand("../../patches", __DIR__)
     for {_file, patch, _upstream, _patched} <- @patches,

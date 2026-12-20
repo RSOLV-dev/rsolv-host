@@ -1,6 +1,26 @@
 --- a/src/wrapper.zig
 +++ b/src/wrapper.zig
-@@ -96,7 +96,7 @@
+@@ -45,6 +45,9 @@
+ 
+     const environ = init.minimal.environ;
+ 
++    // rsolv-host patch: refuse an install dir outside $RUNNER_TEMP before anything is written.
++    try rsolvhostInstallDirCheck(arena, environ);
++
+     // If on linux, maybe install the musl libc runtime file for our pre-compiled Erlang
+     if (comptime IS_LINUX) try maybe_install_musl_runtime(io);
+ 
+@@ -70,6 +73,9 @@
+     // Ensure the destination directory is created
+     try Io.Dir.cwd().createDirPath(io, install_dir);
+ 
++    // rsolv-host patch: remove what first runs killed mid-extraction left behind.
++    rsolvhostSweep(io, arena, install_dir);
++
+     // If the metadata file exists, don't install again
+     var needs_install: bool = false;
+     Io.Dir.cwd().access(io, metadata_path, .{}) catch |err| {
+@@ -96,7 +102,7 @@
              try Io.Dir.cwd().createDirPath(io, install_dir);
          }
  
@@ -9,32 +29,122 @@
      } else {
          log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
      }
-@@ -244,3 +244,28 @@
+@@ -244,3 +250,118 @@
          log.debug("Wrote musl runtime file: {s}", .{build_options.MUSL_RUNTIME_PATH});
      }
  }
 +
-+// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch). Burrito
-+// extracts in place, truncating and rewriting every file, with _metadata.json
-+// written last as the only mark of a finished install. So concurrent first
-+// runs rewrite files under a VM another run has already started: an io_lib.beam
-+// read while it's empty hangs that VM at boot, and a beam.smp being executed
-+// makes the rewriting run fail (FileBusy). Instead, each run extracts into its
-+// own directory beside the install root (outside it, so the cleanup of older
-+// versions never scans it) and renames that into place. The rename replaces
-+// only the empty install_dir; once another run's rename has landed it fails
-+// with DirNotEmpty, and this run uses that complete install.
++// rsolv-host patch (rsolv_host/patches/burrito-atomic-install.patch).
++//
++// Burrito extracts in place, truncating and rewriting every file, with
++// _metadata.json written last as the only mark of a finished install. So
++// concurrent first runs rewrite files under a VM another run has already
++// started: an io_lib.beam read while it's empty hangs that VM at boot, and a
++// beam.smp being executed makes the rewriting run fail (FileBusy). Instead,
++// each first run extracts into a private directory beside the install root,
++// `<root>.partial-<random>` (created exclusively, 0700, never an existing
++// name or a symlink), and renames it over the empty install_dir. Once another
++// run's rename has landed, the rename fails with DirNotEmpty and this run uses
++// that complete install.
++//
++// The install root's parent directory is the lock: every first run holds it
++// shared while it extracts and renames. With it held exclusively (no first run
++// in progress), a run removes the private directories, its own user's, that
++// killed runs left behind, and replaces an install that has no _metadata.json
++// (corrupt: a finished install always has one).
++
++const rsolvhost_partial = ".partial-";
++
 +fn rsolvhostInstall(io: Io, arena: std.mem.Allocator, install_dir: []const u8, metadata_path: []const u8) !void {
 +    const base = std.fs.path.dirname(install_dir).?;
-+    const private = try std.fmt.allocPrint(arena, "{s}.partial-{d}", .{ base, std.os.linux.getpid() });
-+    Io.Dir.cwd().deleteTree(io, private) catch {};
-+    try Io.Dir.cwd().createDirPath(io, private);
-+    defer Io.Dir.cwd().deleteTree(io, private) catch {};
++    const lock = try rsolvhostLock(io, base);
++    var locked = true;
++    defer if (locked) lock.close(io);
++    try lock.lock(io, .shared);
 +
++    const private = try rsolvhostPrivateDir(io, arena, base);
++    defer Io.Dir.cwd().deleteTree(io, private) catch {};
 +    const private_metadata = try std.fs.path.join(arena, &.{ private, "_metadata.json" });
 +    try do_payload_install(io, arena, private, private_metadata);
++
 +    Io.Dir.cwd().rename(private, Io.Dir.cwd(), install_dir, io) catch |err| switch (err) {
-+        error.DirNotEmpty => try Io.Dir.cwd().access(io, metadata_path, .{}),
++        error.DirNotEmpty => {
++            if (rsolvhostExists(io, metadata_path)) return; // another run installed first
++            // Corrupt. Replace it with nobody else installing; recheck, since a
++            // run may have replaced it while this one waited.
++            lock.close(io);
++            locked = false;
++            const exclusive = try rsolvhostLock(io, base);
++            defer exclusive.close(io);
++            try exclusive.lock(io, .exclusive);
++            if (rsolvhostExists(io, metadata_path)) return;
++            const corrupt = try rsolvhostPrivateDir(io, arena, base);
++            defer Io.Dir.cwd().deleteTree(io, corrupt) catch {};
++            try Io.Dir.cwd().rename(install_dir, Io.Dir.cwd(), corrupt, io);
++            try Io.Dir.cwd().rename(private, Io.Dir.cwd(), install_dir, io);
++        },
 +        else => return err,
 +    };
++}
++
++fn rsolvhostExists(io: Io, path: []const u8) bool {
++    Io.Dir.cwd().access(io, path, .{}) catch return false;
++    return true;
++}
++
++fn rsolvhostLock(io: Io, base: []const u8) !Io.File {
++    return Io.Dir.cwd().openFile(io, std.fs.path.dirname(base).?, .{ .allow_directory = true });
++}
++
++// A new directory `<base>.partial-<16 random bytes, hex>`, mode 0700. mkdir
++// fails on any existing name (a symlink included) rather than reuse it.
++fn rsolvhostPrivateDir(io: Io, arena: std.mem.Allocator, base: []const u8) ![]const u8 {
++    var bytes: [16]u8 = undefined;
++    try io.randomSecure(&bytes);
++    const private = try std.fmt.allocPrint(arena, "{s}" ++ rsolvhost_partial ++ "{x}", .{ base, bytes });
++    try Io.Dir.cwd().createDir(io, private, Io.File.Permissions.fromMode(0o700));
++    return private;
++}
++
++// With no first run in progress, removes the `<base>.partial-*` directories
++// (never symlinks) this user owns. Best effort: a run never fails over it.
++fn rsolvhostSweep(io: Io, arena: std.mem.Allocator, install_dir: []const u8) void {
++    const linux = std.os.linux;
++    const base = std.fs.path.dirname(install_dir).?;
++    const lock = rsolvhostLock(io, base) catch return;
++    defer lock.close(io);
++    if (!(lock.tryLock(io, .exclusive) catch return)) return;
++
++    const parent = Io.Dir.cwd().openDir(io, std.fs.path.dirname(base).?, .{ .iterate = true }) catch return;
++    defer parent.close(io);
++    const prefix = std.fmt.allocPrint(arena, "{s}" ++ rsolvhost_partial, .{std.fs.path.basename(base)}) catch return;
++    var it = parent.iterate();
++    while (it.next(io) catch return) |entry| {
++        if (!std.mem.startsWith(u8, entry.name, prefix)) continue;
++        const name = arena.dupeZ(u8, entry.name) catch return;
++        var st: linux.Statx = undefined;
++        const rc = linux.statx(parent.handle, name, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .UID = true }, &st);
++        if (linux.errno(rc) != .SUCCESS) continue;
++        if (!linux.S.ISDIR(st.mode) or st.uid != linux.geteuid()) continue;
++        parent.deleteTree(io, entry.name) catch {};
++    }
++}
++
++// The host's preflight, before anything is extracted: RSOLV_HOST_INSTALL_DIR
++// must be an absolute path strictly inside an absolute $RUNNER_TEMP. Refuses
++// (exit 2, the configuration code) otherwise.
++fn rsolvhostInstallDirCheck(arena: std.mem.Allocator, environ: std.process.Environ) !void {
++    var env = try std.process.Environ.createMap(environ, arena);
++    defer env.deinit();
++    const temp = env.get("RUNNER_TEMP") orelse "";
++    const dir = env.get("RSOLV_HOST_INSTALL_DIR") orelse "";
++    if (std.fs.path.isAbsolute(temp) and std.fs.path.isAbsolute(dir)) {
++        const root = try std.fs.path.resolve(arena, &.{temp});
++        const inside = try std.fs.path.resolve(arena, &.{dir});
++        if (inside.len > root.len + 1 and std.mem.startsWith(u8, inside, root) and
++            (inside[root.len] == '/' or std.mem.eql(u8, root, "/"))) return;
++    }
++    const message = "::error title=RSOLV configuration::Set RSOLV_HOST_INSTALL_DIR so rsolv-host installs under $RUNNER_TEMP. Call RSOLV through its reusable workflows.\n";
++    _ = std.c.write(1, message.ptr, message.len);
++    std.process.exit(2);
 +}

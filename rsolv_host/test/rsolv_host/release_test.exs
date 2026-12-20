@@ -194,7 +194,7 @@ defmodule RsolvHost.ReleaseTest do
   describe "PatchLauncher.execute/1" do
     @patched %{
       "erlang_launcher.zig" => "2d0e8aa845e8ae2d4f2e5e935ef5ba01ae851e0c17edd0cc9801dd22db2eb070",
-      "wrapper.zig" => "3542060594a06d0c4b9ba23ec1a980f6ab1fa4dcc4ca7fef10c996e9d432bdbc"
+      "wrapper.zig" => "184dfb37e671fbec9b2ff3f772ca7e8ad7c5a6bba009edaa2288b618a519669d"
     }
     @patches %{
       "erlang_launcher.zig" => {"burrito-launcher-env.patch", "rsolvhostScrubEnv"},

@@ -153,9 +153,12 @@ the patched launcher refuses any `ERL_*FLAGS`, `ERL_LIBS` or `ERL_COMPILER_OPTIO
 configuration), and removes every `LD_*` variable and `EMU`, so the caller's environment can't
 add VM flags, load a library into the VM or pick another emulator. `scripts/smoke.sh` tries
 each of these against the real binary. Its wrapper is patched too
-(`rsolv_host/patches/burrito-atomic-install.patch`): the first run extracts into a directory
-of its own and renames it into place, so concurrent first runs all start, and none rewrites a
-file another run's VM is reading.
+(`rsolv_host/patches/burrito-atomic-install.patch`): it refuses an install directory outside
+`$RUNNER_TEMP` (exit 2) before it writes anything, and the first run extracts into a private
+directory (random name, created exclusively, mode 0700) and renames it into place, so
+concurrent first runs all start and none rewrites a file another run's VM is reading. A run
+also removes the private directories that killed first runs left behind, and rebuilds an
+install that has no `_metadata.json`.
 
 ```bash
 cd rsolv_host
@@ -170,6 +173,6 @@ scripts/smoke.sh "burrito_out/rsolv_host_linux_$(uname -m)" --online
 
 The ERTS build is reproducible: the same inputs give the same tarball, byte for byte, so a
 rebuild can be checked against `erts.lock`. The first run of the binary extracts it into
-`$RSOLV_HOST_INSTALL_DIR`, which must be under `$RUNNER_TEMP`. Two first runs against the same
-directory race (the loser exits 1, and the extracted tree stays intact), so the workflows must run
-the binary once, serially, before anything else.
+`$RSOLV_HOST_INSTALL_DIR`, which must be under `$RUNNER_TEMP`. Concurrent first runs against the
+same directory are safe: each extracts privately, one rename wins, and every run starts from the
+complete tree (`scripts/smoke.sh` races four, three times).
