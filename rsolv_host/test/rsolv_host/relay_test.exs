@@ -497,7 +497,7 @@ defmodule RsolvHost.RelayTest do
         assert {{:error, reason} = result, elapsed} = timed_run(keeper, 300)
         assert reason in [:session_timeout, {:transport, :timeout}]
         assert RsolvHost.Outcome.exit_code(result) == 3
-        assert elapsed < @cut_ms, inspect(Map.keys(overrides))
+        assert elapsed < @cut_ms, "#{inspect(Map.keys(overrides))}: #{elapsed} ms"
       end
     end
 
