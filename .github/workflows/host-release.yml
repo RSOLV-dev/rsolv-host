@@ -3,13 +3,15 @@
 #            released, attested ERTS; smoke-tested before anything leaves the job.
 #   attest:  build provenance for both binaries (no repository code runs here).
 #   publish: tags only, behind the `release` environment; draft, attach, publish.
+# A release candidate tag (host-vX.Y.Z-rc.N) runs nothing here: it only names the
+# commit the G1 gate measures (rfc151-spike g1.yml), before host-vX.Y.Z goes on it.
 # A pull request that touches the release path runs build and attest as a dry run,
 # on an ERTS built from the same pinned sources (checked against erts.lock), since
 # a pull request must not depend on a release existing.
 name: host-release
 on:
   push:
-    tags: ["host-v*"]
+    tags: ["host-v*", "!host-v*-rc.*"]
   pull_request:
     paths:
       - .github/workflows/host-release.yml
