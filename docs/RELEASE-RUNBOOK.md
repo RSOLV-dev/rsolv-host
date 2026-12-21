@@ -7,6 +7,8 @@ Two workflows publish everything this repository releases (ADR-077, amendment of
 | `.github/workflows/host-erts.yml` | `erts-otp-<OTP version>` | `linux_x86_64.tar.gz`, `linux_aarch64.tar.gz`, `SHA256SUMS`, `provenance.sigstore.jsonl` |
 | `.github/workflows/host-release.yml` | `host-v<app version>` | `rsolv-host-linux-x86_64`, `rsolv-host-linux-aarch64`, `SHA256SUMS`, `provenance.sigstore.jsonl` |
 
+A release candidate tag, `host-v<app version>-rc.<n>`, triggers nothing: `host-release.yml` excludes `host-v*-rc.*`. It only names a commit for a gate that must run on the exact commit to be released (RFC-151's G1, in `rfc151-spike`'s `g1.yml`), and `host-v<app version>` then goes on the same commit. Like every release tag, it can't be moved or deleted.
+
 Both have the same three jobs:
 1. **`build`**, once per architecture, natively on `ubuntu-24.04` and `ubuntu-24.04-arm`, with `contents: read` only and no caches. On a tag it first checks that the tagged commit is a first-parent commit of `main` (a merge commit `main` itself passed through, never a commit from inside a merged branch).
 2. **`attest`**: build provenance for the assets (`actions/attest-build-provenance`), verified straight away with the flags below. It runs no repository code.
