@@ -163,7 +163,7 @@ defmodule RsolvHost.Roles.PublishTest do
     test = self()
 
     envelope =
-      Decision.sign(
+      Keyword.get(opts, :sign, &Decision.sign/2).(
         Keyword.get_lazy(opts, :decision, fn -> decision(context) end),
         context.secret
       )
@@ -879,6 +879,204 @@ defmodule RsolvHost.Roles.PublishTest do
 
       assert result == {:error, {:platform, 409, "already_published"}}
       assert Outcome.exit_code(result) == 2
+    end
+  end
+
+  describe "run/3 given a signed refusal (RFC-151 §5, VBF 11.1)" do
+    @refusal_body "RSOLV could not confirm this finding. It may still be real."
+
+    defp refusal(overrides \\ %{}) do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      Map.merge(
+        %{
+          "v" => 1,
+          "kind" => "refusal",
+          "kid" => "k1",
+          "decision_id" => "r_1",
+          "run_id" => 41,
+          "repository_id" => 555,
+          "issue" => 7,
+          "publish_attempt" => 1,
+          "check_run_id_publish" => 9001,
+          "reason" => "sidecar_unsupported",
+          "effects" => %{
+            "labels" => ["rsolv:unconfirmed"],
+            "comments" => [%{"issue" => 7, "body_sha256" => sha256(@refusal_body)}]
+          },
+          "issued_at" => now |> DateTime.add(-60) |> DateTime.to_iso8601(),
+          "expires_at" => now |> DateTime.add(600) |> DateTime.to_iso8601()
+        },
+        overrides
+      )
+    end
+
+    defp refusal_platform(context, opts \\ []) do
+      platform(
+        context,
+        Keyword.merge(
+          [
+            decision: refusal(),
+            sign: &Decision.sign_refusal/2,
+            bodies: %{"comments" => [%{"issue" => 7, "body" => @refusal_body}]}
+          ],
+          opts
+        )
+      )
+    end
+
+    # Anything that could become code on GitHub: a blob, tree, commit, ref,
+    # pull request, or a compare/tree read on the way to one.
+    defp code_requests(gh),
+      do:
+        for(
+          {_method, path} = request <- FakeGithub.requests(gh),
+          String.starts_with?(path, ["/git/", "/pulls", "/compare"]),
+          do: request
+        )
+
+    test "labels the issue rsolv:unconfirmed, comments the reason, and reports it filed",
+         context do
+      refusal_platform(context)
+
+      assert run(context) == :ok
+
+      assert %{pulls: [], labels: [{7, %{"labels" => ["rsolv:unconfirmed"]}}], comments: comments} =
+               FakeGithub.writes(context.gh)
+
+      assert comments == [{7, %{"body" => @refusal_body}}]
+      assert code_requests(context.gh) == []
+      assert_received {:published, %{"decision_id" => "r_1", "kind" => "refusal"}}
+    end
+
+    test "a re-run posts the comment once and adds no label twice", context do
+      refusal_platform(context)
+
+      assert run(context) == :ok
+      assert run(context) == :ok
+
+      %{comments: comments, labels: labels} = FakeGithub.writes(context.gh)
+      assert comments == [{7, %{"body" => @refusal_body}}]
+      # Adding labels is a union on GitHub: a repeat request adds nothing.
+      assert labels |> Enum.flat_map(fn {7, %{"labels" => l}} -> l end) |> Enum.uniq() ==
+               ["rsolv:unconfirmed"]
+    end
+
+    defp refused_refusal(context, expected) do
+      result = run(context)
+
+      assert result == {:error, expected}
+      assert Outcome.exit_code(result) == 2
+      assert posts(context.gh) == []
+      assert code_requests(context.gh) == []
+      refute_received {:published, _report}
+    end
+
+    test "a forged refusal (changed after signing)", context do
+      refusal_platform(context,
+        tamper: &put_in(&1, ["decision", "reason"], "base_built")
+      )
+
+      refused_refusal(context, :bad_signature)
+    end
+
+    test "an unsigned refusal", context do
+      refusal_platform(context, tamper: &Map.put(&1, "signature", ""))
+      refused_refusal(context, :malformed_decision)
+    end
+
+    test "a refusal signed by a key this workflow does not pin", context do
+      {_public, other} = :crypto.generate_key(:eddsa, :ed25519)
+
+      refusal_platform(context,
+        sign: fn decision, _secret -> Decision.sign_refusal(decision, other) end
+      )
+
+      refused_refusal(context, :bad_signature)
+    end
+
+    test "a refusal under another W's key id", context do
+      refusal_platform(context, decision: refusal(%{"kid" => "other-w"}))
+      refused_refusal(context, :unknown_kid)
+    end
+
+    test "a refusal signed as a publish decision", context do
+      refusal_platform(context, sign: &Decision.sign/2)
+      refused_refusal(context, :bad_signature)
+    end
+
+    for {field, other} <- [
+          run_id: 42,
+          repository_id: 556,
+          check_run_id_publish: 1,
+          publish_attempt: 2
+        ] do
+      test "a refusal bound to another #{field}", context do
+        refusal_platform(context,
+          decision: refusal(%{unquote(to_string(field)) => unquote(other)})
+        )
+
+        refused_refusal(context, {:binding_mismatch, unquote(to_string(field))})
+      end
+    end
+
+    test "a refusal bound to another issue", context do
+      decision =
+        refusal(%{
+          "issue" => 8,
+          "effects" => %{
+            "labels" => ["rsolv:unconfirmed"],
+            "comments" => [%{"issue" => 8, "body_sha256" => sha256(@refusal_body)}]
+          }
+        })
+
+      refusal_platform(context,
+        decision: decision,
+        bodies: %{"comments" => [%{"issue" => 8, "body" => @refusal_body}]}
+      )
+
+      refused_refusal(context, {:binding_mismatch, "issue"})
+    end
+
+    test "a refusal that also carries a change set, branch and pull request", context do
+      code =
+        Map.take(
+          decision(context),
+          ~w(change_set change_set_digest red_paths branch base_sha target_branch)
+        )
+
+      refusal_platform(context, decision: Map.merge(refusal(), code))
+      refused_refusal(context, :malformed_decision)
+    end
+
+    test "a refusal whose effects name a pull request title or commit", context do
+      effects =
+        Map.merge(
+          refusal()["effects"],
+          Map.take(decision(context)["effects"], ~w(pr_title red_commit_message))
+        )
+
+      refusal_platform(context, decision: refusal(%{"effects" => effects}))
+      refused_refusal(context, :malformed_decision)
+    end
+
+    test "a refusal comment whose body differs from its signed digest", context do
+      refusal_platform(context, bodies: %{"comments" => [%{"issue" => 7, "body" => "evil"}]})
+      refused_refusal(context, :digest_mismatch)
+    end
+
+    test "a refusal past its expiry", context do
+      now = DateTime.utc_now() |> DateTime.truncate(:second)
+
+      refusal_platform(context,
+        decision:
+          refusal(%{
+            "issued_at" => now |> DateTime.add(-1_200) |> DateTime.to_iso8601(),
+            "expires_at" => now |> DateTime.add(-1) |> DateTime.to_iso8601()
+          })
+      )
+
+      refused_refusal(context, :expired)
     end
   end
 end

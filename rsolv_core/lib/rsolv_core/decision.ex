@@ -46,6 +46,7 @@ defmodule RsolvCore.Decision do
   alias RsolvCore.{BaseFacts, CanonicalJson, ChangeSet, StrictJson, Text}
 
   @context "rsolv-decision-v1\n"
+  @refusal_context "rsolv-refusal-v1\n"
   @max_validity_s 30 * 60
   @skew_s 60
   @ids ~w(run_id repository_id issue work_attempt verify_attempt publish_attempt
@@ -63,6 +64,12 @@ defmodule RsolvCore.Decision do
              base_sha target_branch branch change_set change_set_digest red_paths
              policy_version verify_mode effects issued_at expires_at base_attributes)
           |> Enum.sort()
+  @refusal_fields ~w(v kind kid decision_id run_id repository_id issue publish_attempt
+                     check_run_id_publish reason effects issued_at expires_at)
+                  |> Enum.sort()
+  @refusal_ids ~w(run_id repository_id issue publish_attempt check_run_id_publish)
+  # ponytail: one label today; a detail label joins this list when the platform signs one.
+  @refusal_labels ["rsolv:unconfirmed"]
 
   @type key :: %{kid: String.t(), public_key: <<_::256>>, not_after: Date.t()}
   @type error ::
@@ -91,6 +98,90 @@ defmodule RsolvCore.Decision do
     signature = :crypto.sign(:eddsa, :none, message!(decision), [secret, :ed25519])
     %{"decision" => decision, "signature" => Base.url_encode64(signature, padding: false)}
   end
+
+  @doc """
+  Signs a refusal decision (RFC-151 §5, VBF 11.1): the platform filing an
+  issue it could not verify as `rsolv:unconfirmed`, with the reason as a
+  comment. Its own context, `"rsolv-refusal-v1\\n"`, so no refusal signature
+  ever verifies as a publish decision, nor the reverse.
+  """
+  @spec sign_refusal(map(), <<_::256>>) :: map()
+  def sign_refusal(%{"kid" => _kid} = decision, secret) do
+    message = @refusal_context <> CanonicalJson.encode!(decision)
+    signature = :crypto.sign(:eddsa, :none, message, [secret, :ed25519])
+    %{"decision" => decision, "signature" => Base.url_encode64(signature, padding: false)}
+  end
+
+  @doc """
+  Verifies a refusal decision's response bytes as `verify/3` does a publish
+  decision: the same `:now` and `:expect`, the same strict decoding, key,
+  validity and binding checks, but the refusal's own context and schema.
+
+  A refusal has exactly `v`, `kind` (`"refusal"`), `kid`, `decision_id`, the
+  five binding fields, `reason` (a lowercase code), `effects`, `issued_at`
+  and `expires_at`. Its `effects` are only `labels` (each one of
+  `#{inspect(@refusal_labels)}`) and exactly one entry in `comments`,
+  on the decision's own issue. Nothing in it can name a commit, branch or
+  pull request.
+
+  An envelope whose decision isn't marked `"kind": "refusal"` is
+  `{:error, :not_a_refusal}`: the caller verifies it with `verify/3`.
+  """
+  @spec verify_refusal(binary(), [key()], now: DateTime.t(), expect: map()) ::
+          {:ok, %{decision: map(), envelope: map()}} | {:error, error() | :not_a_refusal}
+  def verify_refusal(json, keys, opts) do
+    now = Keyword.fetch!(opts, :now)
+    expect = Keyword.fetch!(opts, :expect)
+
+    with :ok <- expected_binding(expect),
+         {:ok, envelope} <- decode(json),
+         :ok <- refusal_kind(envelope),
+         {:ok, decision, signature} <- refusal_shape(envelope),
+         {:ok, key} <- key_for(keys, decision["kid"], now),
+         :ok <- signature(@refusal_context, decision, signature, key),
+         :ok <- version(decision),
+         :ok <- refusal_schema(decision),
+         :ok <- validity(decision, now),
+         :ok <- binding(decision, expect) do
+      {:ok, %{decision: decision, envelope: envelope}}
+    end
+  end
+
+  defp refusal_kind(%{"decision" => %{"kind" => "refusal"}}), do: :ok
+  defp refusal_kind(%{"decision" => %{}}), do: {:error, :not_a_refusal}
+  defp refusal_kind(_envelope), do: {:error, :malformed_decision}
+
+  defp refusal_shape(%{"decision" => decision, "signature" => encoded})
+       when is_binary(encoded) do
+    with true <- decision |> Map.keys() |> Enum.sort() == @refusal_fields,
+         {:ok, <<signature::binary-64>>} <- base64url(encoded) do
+      {:ok, decision, signature}
+    else
+      _malformed -> {:error, :malformed_decision}
+    end
+  end
+
+  defp refusal_shape(_envelope), do: {:error, :malformed_decision}
+
+  defp refusal_schema(%{"issue" => issue} = decision) do
+    if Enum.all?(@refusal_ids, &positive?(decision[&1])) and
+         decision_id?(decision["decision_id"]) and is_binary(decision["reason"]) and
+         decision["reason"] =~ ~r/\A[a-z][a-z_]{0,63}\z/ and
+         refusal_effects?(decision["effects"], issue),
+       do: :ok,
+       else: {:error, :malformed_decision}
+  end
+
+  defp refusal_effects?(
+         %{"labels" => [_ | _] = labels, "comments" => [comment]} = effects,
+         issue
+       )
+       when map_size(effects) == 2 do
+    Enum.all?(labels, &(&1 in @refusal_labels)) and Enum.uniq(labels) == labels and
+      comment?(comment) and comment["issue"] === issue
+  end
+
+  defp refusal_effects?(_effects, _issue), do: false
 
   @doc """
   Parses the accepted public-key set: a JSON list of
@@ -137,7 +228,7 @@ defmodule RsolvCore.Decision do
          {:ok, envelope} <- decode(json),
          {:ok, decision, signature} <- shape(envelope),
          {:ok, key} <- key_for(keys, decision["kid"], now),
-         :ok <- signature(decision, signature, key),
+         :ok <- signature(@context, decision, signature, key),
          :ok <- version(decision),
          :ok <- schema(decision),
          :ok <- validity(decision, now),
@@ -271,10 +362,10 @@ defmodule RsolvCore.Decision do
     end
   end
 
-  defp signature(decision, signature, %{public_key: public_key}) do
+  defp signature(context, decision, signature, %{public_key: public_key}) do
     with {:ok, json} <- CanonicalJson.encode(decision),
          true <-
-           :crypto.verify(:eddsa, :none, @context <> json, signature, [public_key, :ed25519]) do
+           :crypto.verify(:eddsa, :none, context <> json, signature, [public_key, :ed25519]) do
       :ok
     else
       _invalid -> {:error, :bad_signature}

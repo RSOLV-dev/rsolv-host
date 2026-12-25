@@ -366,7 +366,9 @@ defmodule RsolvHost.BaseFactsOptionalTest do
     end
 
     # A 16 MiB response (`Platform.call/5`'s cap) holds about 4 million short
-    # paths; list `--` over them would take hours. Counts come first.
+    # paths; list `--` over them would take hours. Counts come first. The
+    # budget is seconds, not the count's ~100 ms: a loaded runner GCing 12
+    # million list cells took 272 ms against an earlier 200 ms budget.
     test "refuses a maximal, duplicate-heavy, reversed answer by its count, quickly" do
       paths = List.duplicate(".github/workflows/ci.yml", 4_000_000)
 
@@ -378,7 +380,7 @@ defmodule RsolvHost.BaseFactsOptionalTest do
 
       {micros, result} = :timer.tc(fn -> Verify.touched_answer(answer) end)
       assert result == {:error, :too_many_touched_paths}
-      assert micros < 200_000, "#{micros} µs"
+      assert micros < 2_000_000, "#{micros} µs"
     end
 
     test "refuses a large reversed answer of distinct paths by its count, quickly" do
@@ -387,7 +389,7 @@ defmodule RsolvHost.BaseFactsOptionalTest do
 
       {micros, result} = :timer.tc(fn -> Verify.touched_answer(answer) end)
       assert result == {:error, :too_many_touched_paths}
-      assert micros < 200_000, "#{micros} µs"
+      assert micros < 2_000_000, "#{micros} µs"
     end
 
     test "refuses an answer at the path cap quickly, and any duplicate" do
