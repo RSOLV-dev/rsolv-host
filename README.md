@@ -40,7 +40,9 @@ attested binaries) is the design those changes must meet, not something you can 
     the number of issues and their size, and an allowlist of labels.
   - In the publish job: only what a decision signed by the platform (Ed25519) allows: two
     commits (the failing test, then the fix), one branch, one pull request, and the labels and
-    comments the decision names.
+    comments the decision names. When RSOLV could not verify a finding, the platform signs a
+    refusal instead, under its own signing context: the `rsolv:unconfirmed` label and one
+    comment with the reason, on that issue only, and nothing else.
 - **How you know what runs.** RSOLV's workflows will pin each release binary by SHA-256, and the
   platform only accepts workflow commits on its allowlist. Every release will be built in this
   repository by GitHub-hosted runners and carry a build-provenance attestation:

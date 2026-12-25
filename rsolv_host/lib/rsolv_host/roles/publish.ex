@@ -13,6 +13,13 @@ defmodule RsolvHost.Roles.Publish do
   pull request with its labels and comments; report it. Every refusal before the
   first write is configuration (exit 2): the remedy is re-running the issue's
   workflow for a fresh decision.
+
+  A signed refusal (`RsolvCore.Decision.verify_refusal/3`, RFC-151 §5, VBF
+  11.1) is the other decision the platform serves: verify could not produce a
+  verdict, so the issue is filed as `rsolv:unconfirmed` with the reason as a
+  comment. Its effects are only labels and comments on its own issue, through
+  the same re-run-safe label and comment writes; it writes no commit, branch or
+  pull request.
   """
 
   alias RsolvCore.Decision
@@ -80,8 +87,34 @@ defmodule RsolvHost.Roles.Publish do
     with {:ok, %{req: req, raw: raw, binding: %{"pipeline_run_id" => run}}} <-
            TokenKeeper.token(ctx.keeper),
          ctx = Map.merge(ctx, %{req: req, raw: raw, run: run}),
-         {:ok, verified} <- decision(ctx),
-         {:ok, expires_at, 0} <- DateTime.from_iso8601(verified.decision["expires_at"]),
+         {:ok, verified} <- decision(ctx) do
+      write(ctx, verified)
+    else
+      {:ok, _unbound} -> {:error, :run_unbound}
+      error -> error
+    end
+  end
+
+  # RFC-151 §5, VBF 11.1: a refusal files the issue as unconfirmed. Its
+  # verified effects are only labels and comments on its own issue
+  # (`RsolvCore.Decision.verify_refusal/3`), so this path has no change set,
+  # tree, commit, branch or pull request to write, and reads none.
+  defp write(ctx, %{refusal: decision, envelope: envelope}) do
+    with {:ok, expires_at, 0} <- DateTime.from_iso8601(decision["expires_at"]),
+         ctx = until(ctx, expires_at),
+         {:ok, comments} <- refusal_comments(decision, envelope),
+         :ok <- labels(ctx, %{"number" => ctx.issue}, decision["effects"]["labels"]),
+         :ok <- comments(ctx, comments),
+         {:ok, req, raw} <- platform(ctx) do
+      Platform.published(req, raw, ctx.run, ctx.issue, %{
+        decision_id: decision["decision_id"],
+        kind: "refusal"
+      })
+    end
+  end
+
+  defp write(ctx, verified) do
+    with {:ok, expires_at, 0} <- DateTime.from_iso8601(verified.decision["expires_at"]),
          ctx = until(ctx, expires_at),
          :ok <- no_workflow_paths(verified.change_set),
          :ok <- GitTree.within_budget(verified.change_set, verified.decision["red_paths"]),
@@ -93,9 +126,6 @@ defmodule RsolvHost.Roles.Publish do
            write_commits(ctx, verified.decision, verified.change_set, images, base),
          {:ok, pull} <- earlier_pull(ctx, verified.decision, bodies, commits) do
       finish(ctx, verified.decision, bodies, commits, pull)
-    else
-      {:ok, _unbound} -> {:error, :run_unbound}
-      error -> error
     end
   end
 
@@ -124,7 +154,18 @@ defmodule RsolvHost.Roles.Publish do
   defp decision(ctx) do
     case Platform.decision(ctx.req, ctx.raw, ctx.run, ctx.issue) do
       {:ok, bytes} ->
-        Decision.verify(bytes, ctx.keys, now: DateTime.utc_now(), expect: ctx.expect)
+        opts = [now: DateTime.utc_now(), expect: ctx.expect]
+
+        case Decision.verify_refusal(bytes, ctx.keys, opts) do
+          {:ok, %{decision: decision, envelope: envelope}} ->
+            {:ok, %{refusal: decision, envelope: envelope}}
+
+          {:error, :not_a_refusal} ->
+            Decision.verify(bytes, ctx.keys, opts)
+
+          error ->
+            error
+        end
 
       {:error, {:platform, 404, _code}} ->
         {:error, :publish_unavailable}
@@ -151,6 +192,16 @@ defmodule RsolvHost.Roles.Publish do
          true <- length(comments) == length(effects["comments"]),
          true <- Enum.all?(Enum.zip(comments, effects["comments"]), &comment?/1) do
       {:ok, %{pr_body: pr_body, comments: Enum.map(comments, &{&1["issue"], &1["body"]})}}
+    else
+      _mismatch -> {:error, :digest_mismatch}
+    end
+  end
+
+  defp refusal_comments(%{"effects" => %{"comments" => signed}}, envelope) do
+    with %{"bodies" => %{"comments" => comments}} when is_list(comments) <- envelope,
+         true <- length(comments) == length(signed),
+         true <- Enum.all?(Enum.zip(comments, signed), &comment?/1) do
+      {:ok, Enum.map(comments, &{&1["issue"], &1["body"]})}
     else
       _mismatch -> {:error, :digest_mismatch}
     end
