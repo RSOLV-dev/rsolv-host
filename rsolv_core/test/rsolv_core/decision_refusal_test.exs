@@ -176,6 +176,19 @@ defmodule RsolvCore.DecisionRefusalTest do
       assert verify(envelope, context) == {:error, :malformed_decision}
     end
 
+    test "refuses a refusal with two comments, even both on its own issue", context do
+      envelope =
+        with_effects(%{
+          "comments" => [
+            %{"issue" => 7, "body_sha256" => sha256(@body)},
+            %{"issue" => 7, "body_sha256" => sha256("second")}
+          ]
+        })
+        |> Decision.sign_refusal(context.secret)
+
+      assert verify(envelope, context) == {:error, :malformed_decision}
+    end
+
     test "refuses a refusal without a comment", context do
       envelope = with_effects(%{"comments" => []}) |> Decision.sign_refusal(context.secret)
       assert verify(envelope, context) == {:error, :malformed_decision}

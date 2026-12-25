@@ -70,7 +70,6 @@ defmodule RsolvCore.Decision do
   @refusal_ids ~w(run_id repository_id issue publish_attempt check_run_id_publish)
   # ponytail: one label today; a detail label joins this list when the platform signs one.
   @refusal_labels ["rsolv:unconfirmed"]
-  @max_refusal_comments 3
 
   @type key :: %{kid: String.t(), public_key: <<_::256>>, not_after: Date.t()}
   @type error ::
@@ -121,7 +120,7 @@ defmodule RsolvCore.Decision do
   A refusal has exactly `v`, `kind` (`"refusal"`), `kid`, `decision_id`, the
   five binding fields, `reason` (a lowercase code), `effects`, `issued_at`
   and `expires_at`. Its `effects` are only `labels` (each one of
-  `#{inspect(@refusal_labels)}`) and 1–#{@max_refusal_comments} `comments`, every one
+  `#{inspect(@refusal_labels)}`) and exactly one entry in `comments`,
   on the decision's own issue. Nothing in it can name a commit, branch or
   pull request.
 
@@ -174,12 +173,12 @@ defmodule RsolvCore.Decision do
   end
 
   defp refusal_effects?(
-         %{"labels" => [_ | _] = labels, "comments" => [_ | _] = comments} = effects,
+         %{"labels" => [_ | _] = labels, "comments" => [comment]} = effects,
          issue
        )
-       when map_size(effects) == 2 and length(comments) <= @max_refusal_comments do
+       when map_size(effects) == 2 do
     Enum.all?(labels, &(&1 in @refusal_labels)) and Enum.uniq(labels) == labels and
-      Enum.all?(comments, &(comment?(&1) and &1["issue"] === issue))
+      comment?(comment) and comment["issue"] === issue
   end
 
   defp refusal_effects?(_effects, _issue), do: false
